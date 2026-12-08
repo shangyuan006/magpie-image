@@ -1,0 +1,37 @@
+{
+  "name": "magpie-image-workbench",
+  "version": "0.1.0",
+  "description": "AI image generation workbench sidebar page for Magpie (text-to-image, image-to-image, gallery, prompt assistant)",
+  "license": "MIT",
+  "type": "module",
+  "main": "./server/index.mjs",
+  "keywords": [
+    "magpie-plugin",
+    "magpie-page",
+    "image-generation"
+  ],
+  "scripts": {
+    "dev:server": "node server/index.mjs",
+    "build:web": "npm --prefix web run build",
+    "test": "node --test test/*.test.mjs"
+  },
+  "magpie": {
+    "name": "Image Workbench",
+    "page": {
+      "title": "Image Studio",
+      "titles": {
+        "zh": "生图工作台",
+        "zh-TW": "生圖工作台",
+        "ja": "画像生成",
+        "de": "Bildstudio"
+      },
+      "file": "page/index.html",
+      "icon": "page/icon.svg",
+      "keepAlive": true,
+      "service": {
+        "port": 3488,
+        "option": "port"
+      }
+    }
+  }
+}

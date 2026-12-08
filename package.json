@@ -11,7 +11,7 @@
     "image-generation"
   ],
   "scripts": {
-    "dev:server": "node server/index.mjs",
+    "dev:server": "node server/cli.mjs",
     "build:web": "npm --prefix web run build",
     "test": "node --test test/*.test.mjs"
   },

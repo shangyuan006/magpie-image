@@ -129,7 +129,7 @@ export function ModelPicker({
             {value.startsWith('group/') ? '路由分组（按 Magpie 分组故障转移）' : `自定义模型：${value}`}
           </span>
         ) : (
-          <span className="chip chip-muted">跟随 Magpie「设置 › 模型 › 生图模型」</span>
+          <span className="chip chip-muted">跟随 Magpie 默认生图模型（纯生图分组可点右上「手填模型/分组」输入 group/分组名）</span>
         )}
       </div>
     </div>

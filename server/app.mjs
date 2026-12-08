@@ -89,7 +89,13 @@ function isAllowedHost(hostHeader) {
   );
 }
 
-async function readBodyBuffer(req, maxBytes = 64 * 1024 * 1024) {
+async function readBodyBuffer(req, maxBytes = 40 * 1024 * 1024) {
+  const declared = Number(req.headers["content-length"]);
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    const err = new Error("请求体过大");
+    err.status = 413;
+    throw err;
+  }
   const chunks = [];
   let total = 0;
   for await (const chunk of req) {
@@ -103,6 +109,24 @@ async function readBodyBuffer(req, maxBytes = 64 * 1024 * 1024) {
     chunks.push(buf);
   }
   return Buffer.concat(chunks, total);
+}
+
+function createRequestAbortSignal(req, res) {
+  const ac = new AbortController();
+  const abort = () => {
+    if (!res.writableEnded && !ac.signal.aborted) {
+      ac.abort(new Error("客户端已断开连接"));
+    }
+  };
+  req.once("aborted", abort);
+  res.once("close", abort);
+  return {
+    signal: ac.signal,
+    cleanup() {
+      req.off("aborted", abort);
+      res.off("close", abort);
+    },
+  };
 }
 
 async function readJsonBody(req, maxBytes = 2 * 1024 * 1024) {
@@ -301,11 +325,8 @@ export function createHttpHandler({
             return;
           }
         } else if (!allowUnauthenticated) {
-          // Fail-closed until a session token is configured or provided by the bootstrap page.
-          if (provided.length < 16) {
-            sendError(req, res, 401, "缺少会话 Token，请从 Magpie 侧边栏打开工作台", "UNAUTHORIZED");
-            return;
-          }
+          sendError(req, res, 401, "插件会话 Token 尚未初始化，请重新从 Magpie 侧边栏打开", "TOKEN_NOT_INITIALIZED");
+          return;
         }
       }
 
@@ -365,7 +386,7 @@ export function createHttpHandler({
         return;
       }
       if (pathname === "/api/uploads" && method === "POST") {
-        const files = await readMultipartFiles(req, Math.min(80 * 1024 * 1024, MAX_UPLOAD_BYTES * MAX_REFERENCE_IMAGES));
+        const files = await readMultipartFiles(req, Math.min(40 * 1024 * 1024, MAX_UPLOAD_BYTES * MAX_REFERENCE_IMAGES));
         if (files.length === 0) {
           sendError(req, res, 400, "未找到上传的图片文件");
           return;
@@ -582,26 +603,46 @@ export function createHttpHandler({
       // ---- Prompt Assistant ----
       if (pathname === "/api/prompt-assistant/text-to-prompt" && method === "POST") {
         const body = await readJsonBody(req);
-        const result = await promptAssistant.textToPrompt(body);
-        sendJson(req, res, 200, { ok: true, ...result });
+        const { signal, cleanup } = createRequestAbortSignal(req, res);
+        try {
+          const result = await promptAssistant.textToPrompt(body, signal);
+          sendJson(req, res, 200, { ok: true, ...result });
+        } finally {
+          cleanup();
+        }
         return;
       }
       if (pathname === "/api/prompt-assistant/image-to-prompt" && method === "POST") {
         const body = await readJsonBody(req);
-        const result = await promptAssistant.imageToPrompt(body);
-        sendJson(req, res, 200, { ok: true, ...result });
+        const { signal, cleanup } = createRequestAbortSignal(req, res);
+        try {
+          const result = await promptAssistant.imageToPrompt(body, signal);
+          sendJson(req, res, 200, { ok: true, ...result });
+        } finally {
+          cleanup();
+        }
         return;
       }
       if (pathname === "/api/prompt-assistant/inspiration/ideas" && method === "POST") {
         const body = await readJsonBody(req);
-        const result = await promptAssistant.inspirationIdeas(body);
-        sendJson(req, res, 200, { ok: true, ...result });
+        const { signal, cleanup } = createRequestAbortSignal(req, res);
+        try {
+          const result = await promptAssistant.inspirationIdeas(body, signal);
+          sendJson(req, res, 200, { ok: true, ...result });
+        } finally {
+          cleanup();
+        }
         return;
       }
       if (pathname === "/api/prompt-assistant/inspiration/expand" && method === "POST") {
         const body = await readJsonBody(req);
-        const result = await promptAssistant.expandIdea(body);
-        sendJson(req, res, 200, { ok: true, ...result });
+        const { signal, cleanup } = createRequestAbortSignal(req, res);
+        try {
+          const result = await promptAssistant.expandIdea(body, signal);
+          sendJson(req, res, 200, { ok: true, ...result });
+        } finally {
+          cleanup();
+        }
         return;
       }
       if (pathname === "/api/prompt-assistant/sessions" && method === "GET") {
@@ -626,8 +667,13 @@ export function createHttpHandler({
       m = pathname.match(/^\/api\/prompt-assistant\/sessions\/([^/]+)\/refine$/);
       if (m && method === "POST") {
         const body = await readJsonBody(req);
-        const result = await promptAssistant.refineSession(decodeURIComponent(m[1]), body);
-        sendJson(req, res, 200, { ok: true, ...result });
+        const { signal, cleanup } = createRequestAbortSignal(req, res);
+        try {
+          const result = await promptAssistant.refineSession(decodeURIComponent(m[1]), body, signal);
+          sendJson(req, res, 200, { ok: true, ...result });
+        } finally {
+          cleanup();
+        }
         return;
       }
       if (pathname === "/api/prompt-assistant/history" && method === "GET") {

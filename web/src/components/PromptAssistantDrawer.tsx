@@ -122,6 +122,9 @@ export function PromptAssistantDrawer(props: Props) {
     return filtered
   }, [props.chatModels, showAllVision])
 
+  const missingPromptSelection =
+    Boolean(props.promptModel) && !props.chatModels.some((m) => m.id === props.promptModel)
+
   const missingVisionSelection =
     Boolean(props.visionModel) && !visionCandidates.some((m) => m.id === props.visionModel)
 
@@ -336,6 +339,9 @@ export function PromptAssistantDrawer(props: Props) {
               onChange={(e) => props.onPromptModelChange(e.target.value)}
             >
               <option value="">自动选取首个对话模型</option>
+              {missingPromptSelection && (
+                <option value={props.promptModel}>{props.promptModel} (已选)</option>
+              )}
               {props.chatModels.map((m) => (
                 <option key={m.id} value={m.id}>
                   {m.displayName} ({m.id})

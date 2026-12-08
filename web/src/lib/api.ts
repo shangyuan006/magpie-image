@@ -14,6 +14,28 @@ import { magpieBridge } from './bridge'
 
 const SESSION_TOKEN_KEY = 'magpie-image-session-token'
 let sessionToken = ''
+let bootPageUrl = ''
+let lastWakeAt = 0
+
+function isSafeBootUrl(raw: string): boolean {
+  return /^https?:\/\//i.test(raw) || /^wails:\/\//i.test(raw)
+}
+
+export function getBootPageUrl(): string {
+  return bootPageUrl
+}
+
+// Magpie servePageService (pageservice.go:140) only wakes pageHost when raw == ""
+// (the service root path `./`). Touching `./` heals keepAlive iframes after a Bun
+// host restart triggered by plugin changes.
+export function wakePageHost(): Promise<void> {
+  const now = Date.now()
+  if (now - lastWakeAt < 2000) return Promise.resolve()
+  lastWakeAt = now
+  return fetch('./', { method: 'GET', mode: 'cors', cache: 'no-store' })
+    .then(() => {})
+    .catch(() => {})
+}
 
 function readFallbackSessionToken(): string {
   try {
@@ -32,7 +54,7 @@ function writeFallbackSessionToken(tok: string): void {
   }
 }
 
-export function initSessionFromHash(): { dark?: boolean; lang?: string } {
+export function initSessionFromHash(): { dark?: boolean; lang?: string; wall?: boolean } {
   const hash = window.location.hash.replace(/^#/, '')
   const params = new URLSearchParams(hash)
   const tok = params.get('token') || ''
@@ -42,7 +64,12 @@ export function initSessionFromHash(): { dark?: boolean; lang?: string } {
   } else if (!sessionToken) {
     sessionToken = readFallbackSessionToken()
   }
+  const bootParam = params.get('boot') || ''
+  if (bootParam && isSafeBootUrl(bootParam)) {
+    bootPageUrl = bootParam
+  }
   const darkParam = params.get('dark')
+  const wallParam = params.get('wall')
   const lang = params.get('lang') || undefined
   if (hash && !magpieBridge.isEmbedded()) {
     try {
@@ -53,6 +80,7 @@ export function initSessionFromHash(): { dark?: boolean; lang?: string } {
   }
   return {
     dark: darkParam === '1' ? true : darkParam === '0' ? false : undefined,
+    wall: wallParam === '1' ? true : wallParam === '0' ? false : undefined,
     lang,
   }
 }
@@ -81,17 +109,26 @@ export function withTokenQuery(relPath: string): string {
 
 async function fetchWithRetry(url: string, init: RequestInit, retries: number): Promise<Response> {
   let lastRes: Response | null = null
+  let lastErr: unknown = null
   for (let attempt = 0; attempt <= retries; attempt += 1) {
-    const res = await fetch(url, init)
-    if (res.status !== 502 && res.status !== 503) {
-      return res
+    try {
+      const res = await fetch(url, init)
+      if (res.status !== 502 && res.status !== 503) {
+        return res
+      }
+      lastRes = res
+      void wakePageHost()
+    } catch (err) {
+      lastErr = err
+      void wakePageHost()
+      if (attempt >= retries) throw err
     }
-    lastRes = res
     if (attempt < retries) {
       await new Promise((r) => window.setTimeout(r, 700 * (attempt + 1)))
     }
   }
-  return lastRes!
+  if (lastRes) return lastRes
+  throw lastErr instanceof Error ? lastErr : new Error('网络请求失败')
 }
 
 async function requestJson<T>(relPath: string, options: RequestInit = {}): Promise<T> {
@@ -347,7 +384,13 @@ export function connectEventStream(handlers: StreamHandlers): () => void {
   let reconnectTimer: number | null = null
   let pollEpoch = 0
   let errorCount = 0
+  let connState: 'connected' | 'reconnecting' | 'polling' = 'reconnecting'
   let closed = false
+
+  const emitState = (next: 'connected' | 'reconnecting' | 'polling') => {
+    connState = next
+    handlers.onConnectionChange?.(next)
+  }
 
   const clearReconnect = () => {
     if (reconnectTimer !== null) {
@@ -383,7 +426,7 @@ export function connectEventStream(handlers: StreamHandlers): () => void {
   const startPolling = () => {
     if (closed || pollTimer !== null) return
     pollEpoch += 1
-    handlers.onConnectionChange?.('polling')
+    emitState('polling')
     schedulePoll(pollEpoch)
   }
 
@@ -393,9 +436,12 @@ export function connectEventStream(handlers: StreamHandlers): () => void {
     reconnectTimer = window.setTimeout(async () => {
       reconnectTimer = null
       if (closed) return
-      if (!sessionToken) {
+      await wakePageHost()
+      if (closed) return
+      if (magpieBridge.isEmbedded() || !sessionToken) {
         await ensureSessionToken(true).catch(() => {})
       }
+      if (closed) return
       connect()
     }, delayMs)
   }
@@ -411,7 +457,7 @@ export function connectEventStream(handlers: StreamHandlers): () => void {
       if (closed || activeEs !== currentEs) return
       errorCount = 0
       stopPolling()
-      handlers.onConnectionChange?.('connected')
+      emitState('connected')
     }
 
     const bind = <T,>(event: string, fn: (data: T) => void) => {
@@ -436,20 +482,38 @@ export function connectEventStream(handlers: StreamHandlers): () => void {
       currentEs.close()
       activeEs = null
       errorCount += 1
+      void wakePageHost()
+
+      // Desktop direct-loopback self-heal: if Bun host was stopped by another plugin action,
+      // navigate back to the Magpie bootstrap page so servePluginPage wakes pageHost.
+      if (errorCount >= 6 && bootPageUrl && !window.location.pathname.includes('/_magpie/service/')) {
+        window.location.replace(bootPageUrl)
+        return
+      }
+
       if (errorCount >= 3) {
         startPolling()
         scheduleReconnect(10_000)
       } else {
-        handlers.onConnectionChange?.('reconnecting')
+        emitState('reconnecting')
         scheduleReconnect(1200 * errorCount)
       }
     }
   }
 
+  const unsubVisibility = magpieBridge.onVisibility((visible) => {
+    if (!visible || closed) return
+    if (connState !== 'connected') {
+      void wakePageHost()
+      scheduleReconnect(200)
+    }
+  })
+
   connect()
 
   return () => {
     closed = true
+    unsubVisibility()
     clearReconnect()
     stopPolling()
     activeEs?.close()

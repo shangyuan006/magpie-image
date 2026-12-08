@@ -37,6 +37,22 @@ const EMPTY_STATS: Stats = {
 }
 
 const MAX_REFS = 8
+const VALID_RATIOS = new Set(['auto', '1:1', '3:2', '2:3', '4:3', '3:4', '16:9', '9:16'])
+
+function matchesGalleryFilter(
+  t: Task,
+  filterTab: 'all' | 'favorite' | 'text' | 'edit',
+  modelFilter: string,
+  searchQuery: string,
+): boolean {
+  const q = searchQuery.trim().toLowerCase()
+  if (filterTab === 'favorite' && !t.favorite) return false
+  if (filterTab === 'text' && t.mode !== 'text-to-image') return false
+  if (filterTab === 'edit' && t.mode !== 'image-to-image') return false
+  if (modelFilter && t.model !== modelFilter) return false
+  if (q && !t.prompt.toLowerCase().includes(q) && !t.model.toLowerCase().includes(q)) return false
+  return true
+}
 
 export function App() {
   const [mode, setMode] = useState<GenerationMode>('text-to-image')
@@ -76,6 +92,7 @@ export function App() {
   const [filterTab, setFilterTab] = useState<'all' | 'favorite' | 'text' | 'edit'>('all')
   const [searchQuery, setSearchQuery] = useState('')
   const [modelFilter, setModelFilter] = useState('')
+  const [serverFilteredTasks, setServerFilteredTasks] = useState<Task[] | null>(null)
 
   const [lightboxKey, setLightboxKey] = useState<{ taskId: string; index: number } | null>(null)
   const [assistantOpen, setAssistantOpen] = useState(false)
@@ -84,6 +101,10 @@ export function App() {
 
   const toastSeqRef = useRef(0)
   const toastTimerRef = useRef<number | null>(null)
+  const filterReqSeqRef = useRef(0)
+  const lightboxOpenRef = useRef(false)
+  const filterStateRef = useRef({ filterTab, modelFilter, searchQuery })
+  filterStateRef.current = { filterTab, modelFilter, searchQuery }
 
   const showToast = useCallback((text: string, isError = false) => {
     const id = ++toastSeqRef.current
@@ -151,7 +172,7 @@ export function App() {
     const boot = async () => {
       const hashInfo = initSessionFromHash()
       // Non-blocking theme sync so initial data load never stalls 3s on bridge timeout.
-      void magpieBridge.syncInitialTheme(hashInfo.dark, hashInfo.lang)
+      void magpieBridge.syncInitialTheme(hashInfo.dark, hashInfo.lang, hashInfo.wall)
       await ensureSessionToken()
       if (cancelled) return
 
@@ -201,6 +222,19 @@ export function App() {
           next[idx] = incoming
           return next
         })
+        setServerFilteredTasks((prev) => {
+          if (prev === null) return null
+          const { filterTab: ft, modelFilter: mf, searchQuery: sq } = filterStateRef.current
+          const matches = matchesGalleryFilter(incoming, ft, mf, sq)
+          const idx = prev.findIndex((t) => t.id === incoming.id)
+          if (!matches) {
+            return idx < 0 ? prev : prev.filter((t) => t.id !== incoming.id)
+          }
+          if (idx < 0) return [incoming, ...prev]
+          const next = prev.slice()
+          next[idx] = incoming
+          return next
+        })
       }
 
       cleanupStream = connectEventStream({
@@ -227,6 +261,7 @@ export function App() {
         onTaskDelete: ({ id, stats: st }) => {
           if (cancelled) return
           setTasks((prev) => prev.filter((t) => t.id !== id))
+          setServerFilteredTasks((prev) => (prev === null ? null : prev.filter((t) => t.id !== id)))
           setStats(st)
         },
         onConnectionChange: (s) => {
@@ -247,7 +282,7 @@ export function App() {
     const onDrop = (e: DragEvent) => e.preventDefault()
     const onPaste = (e: ClipboardEvent) => {
       // Do not hijack clipboard paste while Lightbox or Prompt Assistant modal is open.
-      if (lightboxKey || assistantOpen) return
+      if (lightboxOpenRef.current || assistantOpen) return
       const items = Array.from(e.clipboardData?.items || [])
       const imageFiles: File[] = []
       for (const item of items) {
@@ -269,7 +304,7 @@ export function App() {
       window.removeEventListener('drop', onDrop)
       window.removeEventListener('paste', onPaste)
     }
-  }, [handleUploadFiles, lightboxKey, assistantOpen])
+  }, [handleUploadFiles, assistantOpen])
 
   const handleToggleUploadSelect = (id: string) => {
     const exists = selectedUploadIds.includes(id)
@@ -439,11 +474,22 @@ export function App() {
         : '',
     )
     if (task.mode === 'text-to-image') {
+      setSelectedUploadIds([])
       setMode('text-to-image')
       showToast('已复用文生图参数到左侧工作台')
     } else {
+      const availableIds = new Set(uploads.map((u) => u.id))
+      const matched = (task.references || [])
+        .map((r) => r.uploadId)
+        .filter((id): id is string => Boolean(id) && availableIds.has(id))
+        .slice(0, MAX_REFS)
+      setSelectedUploadIds(matched)
       setMode('image-to-image')
-      showToast('已复用图生图参数（如需沿用原参考图，可直接点卡片上的「重试」）')
+      if (matched.length > 0) {
+        showToast(`已复用图生图参数并自动勾选 ${matched.length} 张原参考图`)
+      } else {
+        showToast('已复用图生图参数（原参考图不在上传区，如需沿用可直接点卡片「重试」）')
+      }
     }
   }
 
@@ -482,17 +528,45 @@ export function App() {
     }
   }
 
+  const isServerFiltered = filterTab !== 'all' || Boolean(modelFilter) || Boolean(searchQuery.trim())
+
+  useEffect(() => {
+    if (!isServerFiltered) {
+      filterReqSeqRef.current += 1
+      setServerFilteredTasks(null)
+      return
+    }
+    const seq = ++filterReqSeqRef.current
+    const delay = searchQuery.trim() ? 220 : 0
+    const timer = window.setTimeout(() => {
+      const modeParam =
+        filterTab === 'text' ? 'text-to-image' : filterTab === 'edit' ? 'image-to-image' : ''
+      api
+        .listTasks({
+          limit: 200,
+          favorite: filterTab === 'favorite',
+          mode: modeParam,
+          model: modelFilter,
+          q: searchQuery.trim(),
+        })
+        .then((res) => {
+          if (filterReqSeqRef.current === seq) {
+            setServerFilteredTasks(res.tasks)
+          }
+        })
+        .catch(() => {
+          // Fall back to local filtered slice if offline/transient error
+        })
+    }, delay)
+    return () => window.clearTimeout(timer)
+  }, [isServerFiltered, filterTab, modelFilter, searchQuery])
+
   const filteredTasks = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase()
-    return tasks.filter((t) => {
-      if (filterTab === 'favorite' && !t.favorite) return false
-      if (filterTab === 'text' && t.mode !== 'text-to-image') return false
-      if (filterTab === 'edit' && t.mode !== 'image-to-image') return false
-      if (modelFilter && t.model !== modelFilter) return false
-      if (q && !t.prompt.toLowerCase().includes(q) && !t.model.toLowerCase().includes(q)) return false
-      return true
-    })
-  }, [tasks, filterTab, modelFilter, searchQuery])
+    if (isServerFiltered && serverFilteredTasks !== null) {
+      return serverFilteredTasks
+    }
+    return tasks.filter((t) => matchesGalleryFilter(t, filterTab, modelFilter, searchQuery))
+  }, [isServerFiltered, serverFilteredTasks, tasks, filterTab, modelFilter, searchQuery])
 
   // Lightbox navigates within the currently visible (filtered) gallery entries.
   const lightboxEntries = useMemo(() => {
@@ -511,6 +585,15 @@ export function App() {
       (e) => e.task.id === lightboxKey.taskId && e.result.index === lightboxKey.index,
     )
   }, [lightboxEntries, lightboxKey])
+
+  lightboxOpenRef.current = lightboxIndex >= 0
+
+  // Clear stale lightboxKey if its target task was deleted or filtered out.
+  useEffect(() => {
+    if (lightboxKey && lightboxIndex < 0) {
+      setLightboxKey(null)
+    }
+  }, [lightboxKey, lightboxIndex])
 
   return (
     <div className="studio-layout">
@@ -661,7 +744,7 @@ export function App() {
         }}
         onApplyPrompt={(nextPrompt, recRatio) => {
           setPrompt(nextPrompt)
-          if (recRatio && recRatio !== 'auto' && !customSize) {
+          if (recRatio && recRatio !== 'auto' && VALID_RATIOS.has(recRatio) && !customSize) {
             setRatio(recRatio)
           }
           showToast('已将提示词填入主输入框')

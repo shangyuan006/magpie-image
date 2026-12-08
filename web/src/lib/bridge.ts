@@ -116,12 +116,12 @@ class MagpieBridgeClient {
     })
   }
 
-  public async syncInitialTheme(hashDark?: boolean, hashLang?: string): Promise<void> {
+  public async syncInitialTheme(hashDark?: boolean, hashLang?: string, hashWall?: boolean): Promise<void> {
     if (hashDark !== undefined) {
-      this.applyTheme({ dark: hashDark, lang: hashLang || 'zh', tokens: {} })
+      this.applyTheme({ dark: hashDark, lang: hashLang || 'zh', wall: hashWall, tokens: {} })
     } else {
       const prefersDark = window.matchMedia?.('(prefers-color-scheme: dark)').matches
-      this.applyTheme({ dark: Boolean(prefersDark), lang: hashLang || 'zh', tokens: {} })
+      this.applyTheme({ dark: Boolean(prefersDark), lang: hashLang || 'zh', wall: hashWall, tokens: {} })
     }
     if (!this.inIframe) return
     try {
@@ -164,7 +164,7 @@ class MagpieBridgeClient {
       return { adapted, path: res?.path }
     }
     // Standalone browser download: preserve original lossless file without forced PNG transcode.
-    const res = await fetch(imageUrl, { mode: 'cors', cache: 'no-store' })
+    const res = await fetch(imageUrl, { mode: 'cors', cache: 'default' })
     if (!res.ok) throw new Error(`读取图片失败（HTTP ${res.status}）`)
     const raw = await res.blob()
     const ext = origExt.replace(/[^a-z0-9]/gi, '').toLowerCase() || 'png'
@@ -194,7 +194,7 @@ async function canvasToPngBlob(canvas: HTMLCanvasElement): Promise<Blob> {
 }
 
 async function fetchAsBridgePng(imageUrl: string): Promise<{ blob: Blob; adapted: boolean }> {
-  const res = await fetch(imageUrl, { mode: 'cors', cache: 'no-store' })
+  const res = await fetch(imageUrl, { mode: 'cors', cache: 'default' })
   if (!res.ok) throw new Error(`读取图片失败（HTTP ${res.status}）`)
   const raw = await res.blob()
 

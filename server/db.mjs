@@ -72,104 +72,94 @@ async function loadSqliteDriver() {
   };
 }
 
-const SCHEMA_SQL = `
-PRAGMA journal_mode = WAL;
-PRAGMA busy_timeout = 5000;
-PRAGMA synchronous = NORMAL;
-PRAGMA foreign_keys = ON;
-
-CREATE TABLE IF NOT EXISTS kv_settings (
-  key TEXT PRIMARY KEY,
-  value_json TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS presets (
-  id TEXT PRIMARY KEY,
-  name TEXT NOT NULL,
-  config_json TEXT NOT NULL,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS uploads (
-  id TEXT PRIMARY KEY,
-  original_name TEXT NOT NULL,
-  file_name TEXT NOT NULL,
-  mime TEXT NOT NULL,
-  size INTEGER NOT NULL,
-  created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS tasks (
-  id TEXT PRIMARY KEY,
-  mode TEXT NOT NULL,
-  model TEXT NOT NULL,
-  prompt TEXT NOT NULL,
-  params_json TEXT NOT NULL,
-  references_json TEXT NOT NULL DEFAULT '[]',
-  count INTEGER NOT NULL,
-  concurrency INTEGER NOT NULL,
-  status TEXT NOT NULL,
-  stage TEXT NOT NULL,
-  progress INTEGER NOT NULL DEFAULT 0,
-  favorite INTEGER NOT NULL DEFAULT 0,
-  error TEXT NOT NULL DEFAULT '',
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
-  started_at TEXT NOT NULL DEFAULT '',
-  finished_at TEXT NOT NULL DEFAULT ''
-);
-
-CREATE INDEX IF NOT EXISTS idx_tasks_created_at ON tasks(created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
-
-CREATE TABLE IF NOT EXISTS task_results (
-  task_id TEXT NOT NULL,
-  idx INTEGER NOT NULL,
-  ok INTEGER NOT NULL DEFAULT 0,
-  status TEXT NOT NULL,
-  rel_path TEXT NOT NULL DEFAULT '',
-  file_name TEXT NOT NULL DEFAULT '',
-  mime TEXT NOT NULL DEFAULT '',
-  bytes INTEGER NOT NULL DEFAULT 0,
-  revised_prompt TEXT NOT NULL DEFAULT '',
-  actual_size TEXT NOT NULL DEFAULT '',
-  actual_quality TEXT NOT NULL DEFAULT '',
-  output_format TEXT NOT NULL DEFAULT '',
-  error TEXT NOT NULL DEFAULT '',
-  elapsed_ms INTEGER NOT NULL DEFAULT 0,
-  created_at TEXT NOT NULL,
-  PRIMARY KEY (task_id, idx),
-  FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
-);
-
-CREATE TABLE IF NOT EXISTS prompt_sessions (
-  id TEXT PRIMARY KEY,
-  kind TEXT NOT NULL,
-  title TEXT NOT NULL,
-  model TEXT NOT NULL,
-  meta_json TEXT NOT NULL DEFAULT '{}',
-  versions_json TEXT NOT NULL DEFAULT '[]',
-  messages_json TEXT NOT NULL DEFAULT '[]',
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_prompt_sessions_updated ON prompt_sessions(updated_at DESC);
-
-CREATE TABLE IF NOT EXISTS prompt_history (
-  id TEXT PRIMARY KEY,
-  kind TEXT NOT NULL,
-  input_text TEXT NOT NULL,
-  output_prompt TEXT NOT NULL,
-  model TEXT NOT NULL,
-  meta_json TEXT NOT NULL DEFAULT '{}',
-  created_at TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_prompt_history_created ON prompt_history(created_at DESC);
-`;
+const SCHEMA_STATEMENTS = [
+  "PRAGMA journal_mode = WAL",
+  "PRAGMA busy_timeout = 5000",
+  "PRAGMA synchronous = NORMAL",
+  "PRAGMA foreign_keys = ON",
+  `CREATE TABLE IF NOT EXISTS kv_settings (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS presets (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    config_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS uploads (
+    id TEXT PRIMARY KEY,
+    original_name TEXT NOT NULL,
+    file_name TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS tasks (
+    id TEXT PRIMARY KEY,
+    mode TEXT NOT NULL,
+    model TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    params_json TEXT NOT NULL,
+    references_json TEXT NOT NULL DEFAULT '[]',
+    count INTEGER NOT NULL,
+    concurrency INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    progress INTEGER NOT NULL DEFAULT 0,
+    favorite INTEGER NOT NULL DEFAULT 0,
+    error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    started_at TEXT NOT NULL DEFAULT '',
+    finished_at TEXT NOT NULL DEFAULT ''
+  )`,
+  "CREATE INDEX IF NOT EXISTS idx_tasks_created_at ON tasks(created_at DESC)",
+  "CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)",
+  `CREATE TABLE IF NOT EXISTS task_results (
+    task_id TEXT NOT NULL,
+    idx INTEGER NOT NULL,
+    ok INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL,
+    rel_path TEXT NOT NULL DEFAULT '',
+    file_name TEXT NOT NULL DEFAULT '',
+    mime TEXT NOT NULL DEFAULT '',
+    bytes INTEGER NOT NULL DEFAULT 0,
+    revised_prompt TEXT NOT NULL DEFAULT '',
+    actual_size TEXT NOT NULL DEFAULT '',
+    actual_quality TEXT NOT NULL DEFAULT '',
+    output_format TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '',
+    elapsed_ms INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (task_id, idx),
+    FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+  )`,
+  `CREATE TABLE IF NOT EXISTS prompt_sessions (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    model TEXT NOT NULL,
+    meta_json TEXT NOT NULL DEFAULT '{}',
+    versions_json TEXT NOT NULL DEFAULT '[]',
+    messages_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  "CREATE INDEX IF NOT EXISTS idx_prompt_sessions_updated ON prompt_sessions(updated_at DESC)",
+  `CREATE TABLE IF NOT EXISTS prompt_history (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    input_text TEXT NOT NULL,
+    output_prompt TEXT NOT NULL,
+    model TEXT NOT NULL,
+    meta_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+  )`,
+  "CREATE INDEX IF NOT EXISTS idx_prompt_history_created ON prompt_history(created_at DESC)",
+];
 
 export const DEFAULT_PREFERENCES = {
   imageModel: "",
@@ -202,7 +192,9 @@ export async function openDatabase(dataDir) {
   const dbPath = path.join(dataDir, "workbench.sqlite");
   const driver = await loadSqliteDriver();
   const conn = driver.open(dbPath);
-  conn.exec(SCHEMA_SQL);
+  for (const stmt of SCHEMA_STATEMENTS) {
+    conn.exec(stmt);
+  }
   let closed = false;
 
   function withTx(fn) {

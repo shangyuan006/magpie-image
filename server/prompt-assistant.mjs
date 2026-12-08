@@ -74,23 +74,23 @@ function parseIdeasJson(text) {
 }
 
 export function createPromptAssistant({ db, storage, magpie }) {
-  async function resolveChatModel(requestedModel) {
+  async function resolveChatModel(requestedModel, signal) {
     const m = String(requestedModel || "").trim();
     if (m) return m;
     const prefs = db.getPreferences();
     if (prefs.promptModel) return prefs.promptModel;
-    const list = await magpie.listModels();
+    const list = await magpie.listModels({ signal });
     if (list.chatModels.length > 0) return list.chatModels[0].id;
     throw new Error("未找到可用的对话模型，请先在 Magpie 中启用至少一个对话模型");
   }
 
-  async function resolveVisionModel(requestedModel) {
+  async function resolveVisionModel(requestedModel, signal) {
     const m = String(requestedModel || "").trim();
     if (m) return m;
     const prefs = db.getPreferences();
     if (prefs.visionModel) return prefs.visionModel;
     if (prefs.promptModel) return prefs.promptModel;
-    const list = await magpie.listModels();
+    const list = await magpie.listModels({ signal });
     const vision = list.chatModels.find((c) => c.supportsVision);
     if (vision) return vision.id;
     if (list.chatModels.length > 0) return list.chatModels[0].id;
@@ -134,10 +134,13 @@ export function createPromptAssistant({ db, storage, magpie }) {
     return session;
   }
 
-  async function generateExpandedPrompt({ idea, style = "auto", ratio = "auto", language = "zh", model, kind = "text", titleOverride = "" }) {
+  async function generateExpandedPrompt(
+    { idea, style = "auto", ratio = "auto", language = "zh", model, kind = "text", titleOverride = "" },
+    signal,
+  ) {
     const text = String(idea || "").trim();
     if (!text) throw new Error("请先输入你的画面想法");
-    const chosenModel = await resolveChatModel(model);
+    const chosenModel = await resolveChatModel(model, signal);
     const styleDesc = STYLE_LABELS[style] || style;
 
     const system = [
@@ -152,12 +155,15 @@ export function createPromptAssistant({ db, storage, magpie }) {
       ratio && ratio !== "auto" ? `目标画幅比例：${ratio}` : "目标画幅比例：自由发挥",
     ].join("\n");
 
-    const raw = await magpie.completeChat({
-      model: chosenModel,
-      system,
-      messages: [{ role: "user", content: user }],
-      temperature: 0.7,
-    });
+    const raw = await magpie.completeChat(
+      {
+        model: chosenModel,
+        system,
+        messages: [{ role: "user", content: user }],
+        temperature: 0.7,
+      },
+      signal,
+    );
     const prompt = cleanPromptOutput(raw);
     const session = createSessionRecord({
       kind,
@@ -171,11 +177,14 @@ export function createPromptAssistant({ db, storage, magpie }) {
   }
 
   return {
-    textToPrompt(params) {
-      return generateExpandedPrompt({ ...params, kind: "text" });
+    textToPrompt(params, signal) {
+      return generateExpandedPrompt({ ...params, kind: "text" }, signal);
     },
 
-    async imageToPrompt({ sourceType = "upload", uploadId = "", taskId = "", imageIndex = 0, focus = "", language = "zh", model }) {
+    async imageToPrompt(
+      { sourceType = "upload", uploadId = "", taskId = "", imageIndex = 0, focus = "", language = "zh", model },
+      signal,
+    ) {
       let absPath = "";
       let mime = "";
       let title = "图片反推";
@@ -223,7 +232,7 @@ export function createPromptAssistant({ db, storage, magpie }) {
       const bytes = fs.readFileSync(absPath);
       const detectedMime = detectImageMime(bytes) || mime || "image/png";
       const dataUrl = `data:${detectedMime};base64,${bytes.toString("base64")}`;
-      const chosenModel = await resolveVisionModel(model);
+      const chosenModel = await resolveVisionModel(model, signal);
 
       const system = [
         "你是专业图像视觉分析与 AI 绘画提示词还原专家。",
@@ -235,20 +244,23 @@ export function createPromptAssistant({ db, storage, magpie }) {
         ? `请还原这张图的生图提示词，并特别侧重：${focus}`
         : "请精准还原这张图片的生图提示词。";
 
-      const raw = await magpie.completeChat({
-        model: chosenModel,
-        system,
-        messages: [
-          {
-            role: "user",
-            content: [
-              { type: "text", text: instruction },
-              { type: "image_url", image_url: { url: dataUrl } },
-            ],
-          },
-        ],
-        temperature: 0.4,
-      });
+      const raw = await magpie.completeChat(
+        {
+          model: chosenModel,
+          system,
+          messages: [
+            {
+              role: "user",
+              content: [
+                { type: "text", text: instruction },
+                { type: "image_url", image_url: { url: dataUrl } },
+              ],
+            },
+          ],
+          temperature: 0.4,
+        },
+        signal,
+      );
       const prompt = cleanPromptOutput(raw);
       const session = createSessionRecord({
         kind: "image",
@@ -261,8 +273,8 @@ export function createPromptAssistant({ db, storage, magpie }) {
       return { session, prompt };
     },
 
-    async inspirationIdeas({ category = "随机", mood = "随机", style = "随机", seed = "", ratio = "auto", model }) {
-      const chosenModel = await resolveChatModel(model);
+    async inspirationIdeas({ category = "随机", mood = "随机", style = "随机", seed = "", ratio = "auto", model }, signal) {
+      const chosenModel = await resolveChatModel(model, signal);
       const system = [
         "你是富有想象力的视觉创意总监。",
         "请生成 4 个彼此截然不同、画面感极强的 AI 生图创意方向，并严格以 JSON 数组输出。",
@@ -280,30 +292,36 @@ export function createPromptAssistant({ db, storage, magpie }) {
         .filter(Boolean)
         .join("\n");
 
-      const raw = await magpie.completeChat({
-        model: chosenModel,
-        system,
-        messages: [{ role: "user", content: user }],
-        temperature: 0.9,
-      });
+      const raw = await magpie.completeChat(
+        {
+          model: chosenModel,
+          system,
+          messages: [{ role: "user", content: user }],
+          temperature: 0.9,
+        },
+        signal,
+      );
       return { model: chosenModel, ideas: parseIdeasJson(raw) };
     },
 
-    expandIdea({ title, summary, style = "auto", ratio = "auto", language = "zh", model }) {
+    expandIdea({ title, summary, style = "auto", ratio = "auto", language = "zh", model }, signal) {
       const combined = [title, summary].filter(Boolean).join(" —— ");
       if (!combined) throw new Error("灵感内容为空");
-      return generateExpandedPrompt({
-        idea: combined,
-        style,
-        ratio,
-        language,
-        model,
-        kind: "inspiration",
-        titleOverride: String(title || combined).slice(0, 32),
-      });
+      return generateExpandedPrompt(
+        {
+          idea: combined,
+          style,
+          ratio,
+          language,
+          model,
+          kind: "inspiration",
+          titleOverride: String(title || combined).slice(0, 32),
+        },
+        signal,
+      );
     },
 
-    async refineSession(sessionId, { instruction, baseVersionId = "", model }) {
+    async refineSession(sessionId, { instruction, baseVersionId = "", model }, signal) {
       const session = db.getPromptSession(sessionId);
       if (!session) {
         const err = new Error("提示词会话不存在");
@@ -313,7 +331,7 @@ export function createPromptAssistant({ db, storage, magpie }) {
       const text = String(instruction || "").trim();
       if (!text) throw new Error("请输入修改意见");
 
-      const chosenModel = await resolveChatModel(model || session.model);
+      const chosenModel = await resolveChatModel(model || session.model, signal);
       const baseVersion =
         session.versions.find((v) => v.id === baseVersionId) ||
         session.versions[session.versions.length - 1];
@@ -328,12 +346,15 @@ export function createPromptAssistant({ db, storage, magpie }) {
         { role: "user", content: `当前提示词版本：\n${basePrompt}\n\n请按以下要求修改：\n${text}` },
       ];
 
-      const raw = await magpie.completeChat({
-        model: chosenModel,
-        system,
-        messages,
-        temperature: 0.6,
-      });
+      const raw = await magpie.completeChat(
+        {
+          model: chosenModel,
+          system,
+          messages,
+          temperature: 0.6,
+        },
+        signal,
+      );
       const prompt = cleanPromptOutput(raw);
       const now = new Date().toISOString();
       const nextNum = session.versions.length + 1;

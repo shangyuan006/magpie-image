@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { api, withTokenQuery } from '../lib/api'
 import { copyTextSafe, magpieBridge } from '../lib/bridge'
 import type { Task, TaskResult } from '../types'
@@ -29,6 +29,16 @@ export function ImageLightbox(props: Props) {
   const [compareMode, setCompareMode] = useState(false)
   const [compareRatio, setCompareRatio] = useState(50)
   const [busyAction, setBusyAction] = useState('')
+  const compareBoxRef = useRef<HTMLDivElement | null>(null)
+
+  const updateCompareFromClientX = (clientX: number) => {
+    const el = compareBoxRef.current
+    if (!el) return
+    const rect = el.getBoundingClientRect()
+    if (rect.width <= 0) return
+    const pct = ((clientX - rect.left) / rect.width) * 100
+    setCompareRatio(Math.max(0, Math.min(100, pct)))
+  }
 
   const hasRef = Boolean(entry?.task.references && entry.task.references.length > 0)
   const imgUrl = useMemo(
@@ -59,7 +69,13 @@ export function ImageLightbox(props: Props) {
       }
       const target = e.target as HTMLElement | null
       const tag = target?.tagName?.toLowerCase()
-      if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable) {
+      if (
+        tag === 'input' ||
+        tag === 'textarea' ||
+        tag === 'select' ||
+        target?.isContentEditable ||
+        target?.getAttribute('role') === 'slider'
+      ) {
         return
       }
       if (e.key === 'ArrowLeft' && currentIndex > 0) {
@@ -170,25 +186,67 @@ export function ImageLightbox(props: Props) {
 
           <div className={`lightbox-canvas ${!compareMode && zoomed ? 'zoomed' : ''}`}>
             {compareMode && firstRefUrl ? (
-              <div className="compare-box">
-                <img className="compare-base" src={imgUrl} alt="生成图" crossOrigin="anonymous" />
+              <div
+                ref={compareBoxRef}
+                className="compare-box"
+                role="slider"
+                tabIndex={0}
+                aria-label="原图与生成结果对比滑块"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={Math.round(compareRatio)}
+                onPointerDown={(e) => {
+                  if (e.button !== 0) return
+                  e.preventDefault()
+                  e.currentTarget.setPointerCapture(e.pointerId)
+                  updateCompareFromClientX(e.clientX)
+                }}
+                onPointerMove={(e) => {
+                  if (!e.currentTarget.hasPointerCapture(e.pointerId)) return
+                  updateCompareFromClientX(e.clientX)
+                }}
+                onPointerUp={(e) => {
+                  if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                    e.currentTarget.releasePointerCapture(e.pointerId)
+                  }
+                }}
+                onPointerCancel={(e) => {
+                  if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                    e.currentTarget.releasePointerCapture(e.pointerId)
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'ArrowLeft') {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    setCompareRatio((r) => Math.max(0, r - 5))
+                  } else if (e.key === 'ArrowRight') {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    setCompareRatio((r) => Math.min(100, r + 5))
+                  } else if (e.key === 'Home') {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    setCompareRatio(0)
+                  } else if (e.key === 'End') {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    setCompareRatio(100)
+                  }
+                }}
+              >
+                <img className="compare-base" src={imgUrl} alt="生成图" crossOrigin="anonymous" draggable={false} />
                 <img
                   className="compare-overlay"
                   src={firstRefUrl}
                   alt="参考原图"
                   crossOrigin="anonymous"
+                  draggable={false}
                   style={{ clipPath: `inset(0 ${100 - compareRatio}% 0 0)` }}
                 />
-                <div className="compare-divider" style={{ left: `${compareRatio}%` }} />
-                <input
-                  type="range"
-                  className="compare-slider"
-                  aria-label="原图与生成结果对比滑块"
-                  min={0}
-                  max={100}
-                  value={compareRatio}
-                  onChange={(e) => setCompareRatio(Number(e.target.value))}
-                />
+                <div className="compare-divider" style={{ left: `${compareRatio}%` }}>
+                  <span className="compare-handle" aria-hidden="true">↔</span>
+                </div>
                 <span className="compare-tag left">参考原图</span>
                 <span className="compare-tag right">生成结果</span>
               </div>

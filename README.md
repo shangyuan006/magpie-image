@@ -49,9 +49,13 @@ docker exec -it magpie magpie plugin add /config/local-plugins/magpie-image
 
 ### 可选插件配置（`plugins.json` 的 `options`）
 
-- `port`：插件本地服务端口（默认 `3488`，不可与 Magpie 网关端口相同，修改后插件会自动重绑）
+- `port`：插件本地服务端口（默认 `3488`，不可与 Magpie 网关端口相同，修改并重启插件宿主后生效）
 - `gatewayUrl`：覆盖默认 Magpie 网关地址（默认读取宿主注入的 `MAGPIE_ADDR`）
 - `gatewayKey`：可选网关密钥（默认同容器 loopback 调用免密）
+
+### 运行注意事项
+
+- 在 Magpie 中安装、更新、启停或修改任意插件配置时，Magpie 会重启插件宿主进程；此时正在执行中的生图任务会被安全标记为 `interrupted`，可在画廊中一键重试。
 
 ## 本地开发与构建
 

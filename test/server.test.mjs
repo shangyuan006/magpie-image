@@ -4,7 +4,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { createWorkbenchServer } from "../server/index.mjs";
+import { createWorkbenchServer } from "../server/core.mjs";
 
 // Minimal valid 1x1 PNG bytes
 const TINY_PNG = Buffer.from(
@@ -204,6 +204,32 @@ test("full workbench API, security, SSE, text/edit generation, export, and promp
       body: svgForm,
     });
     assert.equal(svgUpload.status, 400);
+
+    // Oversized Content-Length must be rejected early with 413
+    const hugeStatus = await new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: "127.0.0.1",
+          port,
+          method: "POST",
+          path: "/api/uploads",
+          headers: {
+            ...authHeaders,
+            "Content-Type": "multipart/form-data; boundary=----test",
+            "Content-Length": String(50 * 1024 * 1024),
+          },
+        },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode);
+        },
+      );
+      req.on("error", () => {
+        // server may close socket after sending 413
+      });
+      req.end("tiny");
+    });
+    assert.equal(hugeStatus, 413);
 
     // 2. Model discovery (?kind=chat,image)
     const modelsRes = await fetch(`${base}/api/models`, { headers: authHeaders });
@@ -447,6 +473,9 @@ test("restart recovery marks leftover running/queued tasks as interrupted", asyn
   await srv1.close();
 
   const srv2 = await createWorkbenchServer({ dataDir });
+  // Before binding the port (e.g. while a retiring host still owns it), do not mark active tasks interrupted yet.
+  assert.equal(srv2.db.getTask("task_stale_1").status, "running");
+  await srv2.listen(0);
   const recovered = srv2.db.getTask("task_stale_1");
   assert.equal(recovered.status, "interrupted");
   assert.equal(recovered.results[0].status, "interrupted");

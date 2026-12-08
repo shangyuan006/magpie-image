@@ -26,6 +26,7 @@
   }
 
   function parsePort(v) {
+    if (v === undefined || v === null || v === "" || typeof v === "boolean") return DEFAULT_PORT;
     const n = Number(v);
     if (Number.isInteger(n) && n >= 1 && n <= 65535) return n;
     return DEFAULT_PORT;
@@ -35,6 +36,10 @@
     if (rawService) {
       const u = new URL(rawService, location.href);
       if (!u.pathname.endsWith("/")) u.pathname += "/";
+      // Preserve ?_o=<origin> so Magpie expands CSP 'self' to the browser origin even behind
+      // reverse proxies (e.g. default Nginx proxy_pass) that do not forward Host.
+      const origO = new URLSearchParams(location.search).get("_o");
+      if (origO) u.searchParams.set("_o", origO);
       u.hash = "";
       return u.href;
     }
@@ -61,21 +66,32 @@
       }
       let token = typeof opts.token === "string" && opts.token.length >= 16 ? opts.token : "";
       if (!token) {
-        token = randomToken();
+        const nextToken = randomToken();
         try {
-          const saved = await api.options.set({ ...opts, token });
+          const saved = await api.options.set({ ...opts, token: nextToken });
           if (saved && typeof saved.token === "string" && saved.token.length >= 16) {
-            token = saved.token;
+            // options.set triggers RestartFor on Magpie's Bun host; reload the bootstrap
+            // document so servePluginPage wakes pageHost with the persisted token before
+            // navigating to the service URL (critical for desktop direct loopback too).
+            if (statusEl) statusEl.textContent = "首次初始化会话令牌，正在启动工作台服务…";
+            location.reload();
+            return;
           }
-        } catch {
-          // If options.set is rate-limited, re-read in case another tab wrote it first.
+          throw new Error("插件会话令牌写入未生效，请点击重试");
+        } catch (setErr) {
+          // If options.set was rate-limited (e.g. 429 from another tab), re-read persisted options.
           try {
             const latest = (await api.options.get()) || {};
             if (typeof latest.token === "string" && latest.token.length >= 16) {
               token = latest.token;
+              opts = latest;
             }
           } catch {
-            // keep generated token
+            // handled below
+          }
+          if (!token) {
+            const reason = setErr instanceof Error ? setErr.message : String(setErr);
+            throw new Error(`初始化插件会话令牌失败（${reason || "请稍后重试"}）`);
           }
         }
       }
@@ -84,9 +100,13 @@
       const base = normalizeServiceBase(api.service, port);
 
       const hash = new URLSearchParams();
-      if (token) hash.set("token", token);
+      hash.set("token", token);
       hash.set("dark", theme?.dark ? "1" : "0");
+      hash.set("wall", theme?.wall ? "1" : "0");
       if (theme?.lang) hash.set("lang", String(theme.lang));
+      if (!api.service && location.href) {
+        hash.set("boot", location.href);
+      }
 
       location.replace(`${base}#${hash.toString()}`);
     } catch (err) {

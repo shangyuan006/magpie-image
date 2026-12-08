@@ -141,6 +141,13 @@ function cleanExtra(extra) {
   return out;
 }
 
+function longFetchInit(init) {
+  if (typeof globalThis.Bun !== "undefined") {
+    return { ...init, timeout: false };
+  }
+  return init;
+}
+
 export function createMagpieClient({ getBaseUrl, getGatewayKey }) {
   let modelCache = { at: 0, data: null };
 
@@ -174,16 +181,19 @@ export function createMagpieClient({ getBaseUrl, getGatewayKey }) {
       }
     },
 
-    async listModels({ force = false } = {}) {
+    async listModels({ force = false, signal } = {}) {
       const now = Date.now();
       if (!force && modelCache.data && now - modelCache.at < 15_000) {
         return modelCache.data;
       }
       const url = `${baseUrl()}/v1/models?kind=chat,image`;
+      const timeoutSig = AbortSignal.timeout(15_000);
+      const effectiveSignal =
+        signal && typeof AbortSignal.any === "function" ? AbortSignal.any([signal, timeoutSig]) : signal || timeoutSig;
       const res = await fetch(url, {
         method: "GET",
         headers: gatewayHeaders(apiKey()),
-        signal: AbortSignal.timeout(15_000),
+        signal: effectiveSignal,
       });
       if (!res.ok) {
         throw new Error(`拉取 Magpie 模型列表失败（${await readUpstreamError(res)}）`);
@@ -297,12 +307,15 @@ export function createMagpieClient({ getBaseUrl, getGatewayKey }) {
             return `data:${mime};base64,${bytes.toString("base64")}`;
           });
           const body = { ...extra, ...commonFields, images };
-          res = await fetch(endpoint, {
-            method: "POST",
-            headers: gatewayHeaders(apiKey(), { "Content-Type": "application/json" }),
-            body: JSON.stringify(body),
-            signal,
-          });
+          res = await fetch(
+            endpoint,
+            longFetchInit({
+              method: "POST",
+              headers: gatewayHeaders(apiKey(), { "Content-Type": "application/json" }),
+              body: JSON.stringify(body),
+              signal,
+            }),
+          );
         } else {
           const form = new FormData();
           for (const [k, v] of Object.entries(commonFields)) {
@@ -318,22 +331,28 @@ export function createMagpieClient({ getBaseUrl, getGatewayKey }) {
             const fileName = img.originalName || `ref-${i + 1}.${extensionFromMime(mime)}`;
             form.append("image[]", new Blob([bytes], { type: mime }), path.basename(fileName));
           }
-          res = await fetch(endpoint, {
-            method: "POST",
-            headers: gatewayHeaders(apiKey()),
-            body: form,
-            signal,
-          });
+          res = await fetch(
+            endpoint,
+            longFetchInit({
+              method: "POST",
+              headers: gatewayHeaders(apiKey()),
+              body: form,
+              signal,
+            }),
+          );
         }
       } else {
         const endpoint = `${baseUrl()}/v1/images/generations`;
         const body = { ...extra, ...commonFields };
-        res = await fetch(endpoint, {
-          method: "POST",
-          headers: gatewayHeaders(apiKey(), { "Content-Type": "application/json" }),
-          body: JSON.stringify(body),
-          signal,
-        });
+        res = await fetch(
+          endpoint,
+          longFetchInit({
+            method: "POST",
+            headers: gatewayHeaders(apiKey(), { "Content-Type": "application/json" }),
+            body: JSON.stringify(body),
+            signal,
+          }),
+        );
       }
 
       if (!res.ok) {
@@ -373,7 +392,7 @@ export function createMagpieClient({ getBaseUrl, getGatewayKey }) {
           };
         }
         if (typeof item?.url === "string" && /^https?:\/\//i.test(item.url)) {
-          const imgRes = await fetch(item.url, { signal });
+          const imgRes = await fetch(item.url, longFetchInit({ signal }));
           if (!imgRes.ok) {
             throw new Error(`下载上游图片 URL 失败（HTTP ${imgRes.status}）`);
           }
@@ -412,12 +431,15 @@ export function createMagpieClient({ getBaseUrl, getGatewayKey }) {
       const effectiveSignal =
         signal && typeof AbortSignal.any === "function" ? AbortSignal.any([signal, timeoutSig]) : signal || timeoutSig;
 
-      const res = await fetch(endpoint, {
-        method: "POST",
-        headers: gatewayHeaders(apiKey(), { "Content-Type": "application/json" }),
-        body: JSON.stringify(body),
-        signal: effectiveSignal,
-      });
+      const res = await fetch(
+        endpoint,
+        longFetchInit({
+          method: "POST",
+          headers: gatewayHeaders(apiKey(), { "Content-Type": "application/json" }),
+          body: JSON.stringify(body),
+          signal: effectiveSignal,
+        }),
+      );
       if (!res.ok) {
         throw new Error(`提示词模型调用失败（${await readUpstreamError(res)}）`);
       }

@@ -414,7 +414,7 @@ export function createHttpHandler({
         const abs = storage.resolveOutputPath(resItem.relPath);
         let bytes;
         try {
-          bytes = fs.readFileSync(abs);
+          bytes = await fs.promises.readFile(abs);
         } catch {
           sendError(req, res, 404, "源结果图文件不存在");
           return;
@@ -454,21 +454,28 @@ export function createHttpHandler({
         return;
       }
 
-      // ---- Tasks & Stats ----
+      // ---- Tasks, Stats & Storage ----
       if (pathname === "/api/stats" && method === "GET") {
         sendJson(req, res, 200, { ok: true, stats: db.getStats() });
         return;
       }
+      if (pathname === "/api/storage" && method === "GET") {
+        const usage = await storage.getUsage();
+        sendJson(req, res, 200, { ok: true, usage });
+        return;
+      }
       if (pathname === "/api/tasks" && method === "GET") {
-        const tasks = db.listTasks({
-          limit: Number(url.searchParams.get("limit") || 80),
+        const page = db.listTasksPage({
+          limit: Number(url.searchParams.get("limit") || 40),
           activeOnly: url.searchParams.get("active") === "1",
           favoriteOnly: url.searchParams.get("favorite") === "1",
           mode: url.searchParams.get("mode") || "",
           model: url.searchParams.get("model") || "",
           q: url.searchParams.get("q") || "",
+          beforeCreatedAt: url.searchParams.get("beforeCreatedAt") || "",
+          beforeId: url.searchParams.get("beforeId") || "",
         });
-        sendJson(req, res, 200, { ok: true, tasks, stats: db.getStats() });
+        sendJson(req, res, 200, { ok: true, tasks: page.tasks, hasMore: page.hasMore, stats: db.getStats() });
         return;
       }
       if (pathname === "/api/tasks" && method === "POST") {
@@ -490,6 +497,23 @@ export function createHttpHandler({
           uploadIds: body.uploadIds,
         });
         sendJson(req, res, 201, { ok: true, task, stats: db.getStats() });
+        return;
+      }
+      if (pathname === "/api/tasks/cleanup-failed" && method === "POST") {
+        const { deletedCount, stats } = queue.cleanupFailedTasks();
+        const usage = await storage.getUsage();
+        sendJson(req, res, 200, { ok: true, deletedCount, stats, usage });
+        return;
+      }
+      if (pathname === "/api/tasks/batch-delete" && method === "POST") {
+        const body = await readJsonBody(req);
+        if (!Array.isArray(body.ids) || body.ids.length === 0) {
+          sendError(req, res, 400, "请选择要删除的任务");
+          return;
+        }
+        const { deletedCount, stats } = queue.deleteTasks(body.ids);
+        const usage = await storage.getUsage();
+        sendJson(req, res, 200, { ok: true, deletedCount, stats, usage });
         return;
       }
       m = pathname.match(/^\/api\/tasks\/([^/]+)$/);
@@ -515,7 +539,8 @@ export function createHttpHandler({
       }
       m = pathname.match(/^\/api\/tasks\/([^/]+)\/retry$/);
       if (m && method === "POST") {
-        const task = queue.retryTask(decodeURIComponent(m[1]));
+        const body = await readJsonBody(req);
+        const task = queue.retryTask(decodeURIComponent(m[1]), { failedOnly: Boolean(body.failedOnly) });
         sendJson(req, res, 201, { ok: true, task, stats: db.getStats() });
         return;
       }
@@ -552,7 +577,7 @@ export function createHttpHandler({
           sendError(req, res, 404, "结果图片不存在");
           return;
         }
-        const exported = storage.exportOutputImage({
+        const exported = await storage.exportOutputImage({
           relPath: item.relPath,
           mime: item.mime,
           prompt: task.prompt,

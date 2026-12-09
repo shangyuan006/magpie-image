@@ -141,6 +141,16 @@ export interface Stats {
   succeededTasks: number
   failedTasks: number
   totalImages: number
+  models?: string[]
+}
+
+export interface StorageUsage {
+  totalBytes: number
+  outputsBytes: number
+  uploadsBytes: number
+  refsBytes: number
+  exportsBytes: number
+  dbBytes: number
 }
 
 export interface PromptVersion {

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { withTokenQuery } from '../lib/api'
-import type { Stats, Task, TaskResult } from '../types'
+import type { Stats, StorageUsage, Task, TaskResult } from '../types'
 
 const STATUS_LABELS: Record<string, string> = {
   queued: '排队中',
@@ -23,16 +23,31 @@ function formatTime(iso: string): string {
 }
 
 function formatBytes(bytes: number): string {
-  if (!bytes) return ''
+  if (!bytes) return '0 B'
   if (bytes < 1024) return `${bytes} B`
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
-  return `${(bytes / 1024 / 1024).toFixed(2)} MB`
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+  return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`
+}
+
+function formatElapsed(startIso: string, nowMs: number): string {
+  if (!startIso) return ''
+  const ms = Date.parse(startIso)
+  if (!Number.isFinite(ms)) return ''
+  const secs = Math.max(0, Math.floor((nowMs - ms) / 1000))
+  if (secs < 60) return `${secs}s`
+  const mins = Math.floor(secs / 60)
+  const rem = secs % 60
+  return `${mins}m${String(rem).padStart(2, '0')}s`
 }
 
 interface Props {
   allTasks: Task[]
   filteredTasks: Task[]
   stats: Stats
+  storageUsage: StorageUsage | null
+  hasMore: boolean
+  loadingMore: boolean
   filterTab: 'all' | 'favorite' | 'text' | 'edit'
   searchQuery: string
   modelFilter: string
@@ -43,11 +58,15 @@ interface Props {
   onFilterTabChange: (tab: 'all' | 'favorite' | 'text' | 'edit') => void
   onSearchChange: (q: string) => void
   onModelFilterChange: (m: string) => void
+  onLoadMore: () => void
   onOpenLightbox: (task: Task, result: TaskResult) => void
   onCancelTask: (id: string) => void
   onRetryTask: (id: string) => void
+  onRetryFailedTask: (id: string) => void
   onToggleFavorite: (task: Task) => void
   onDeleteTask: (id: string) => void
+  onCleanupFailed: () => Promise<void>
+  onBatchDeleteTasks: (ids: string[]) => Promise<void>
   onReuseTask: (task: Task) => void
   onUseResultAsRef: (task: Task, result: TaskResult) => void
   onReversePrompt: (task: Task, result: TaskResult) => void
@@ -55,26 +74,64 @@ interface Props {
 
 export function GalleryView(props: Props) {
   const [confirmDeleteId, setConfirmDeleteId] = useState('')
+  const [confirmCleanup, setConfirmCleanup] = useState(false)
+  const [batchMode, setBatchMode] = useState(false)
+  const [selectedTaskIds, setSelectedTaskIds] = useState<Set<string>>(() => new Set())
+  const [confirmBatchDelete, setConfirmBatchDelete] = useState(false)
+  const [batchBusy, setBatchBusy] = useState(false)
+  const [nowMs, setNowMs] = useState(() => Date.now())
+
   const confirmTimerRef = useRef<number | null>(null)
+  const cleanupTimerRef = useRef<number | null>(null)
+  const batchConfirmTimerRef = useRef<number | null>(null)
+
+  const hasActiveTasks = useMemo(
+    () => props.filteredTasks.some((t) => t.status === 'queued' || t.status === 'running'),
+    [props.filteredTasks],
+  )
+
+  useEffect(() => {
+    if (!hasActiveTasks) return
+    setNowMs(Date.now())
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000)
+    return () => window.clearInterval(id)
+  }, [hasActiveTasks])
 
   const uniqueModels = useMemo(() => {
-    const set = new Set<string>()
+    const set = new Set<string>(props.stats.models || [])
     for (const t of props.allTasks) {
       if (t.model) set.add(t.model)
     }
-    return Array.from(set)
-  }, [props.allTasks])
+    return Array.from(set).sort()
+  }, [props.stats.models, props.allTasks])
 
-  // Reset stale model filter if all tasks of that model were deleted.
+  // Reset stale model filter if all tasks of that model were deleted from SQLite.
   useEffect(() => {
-    if (props.modelFilter && !uniqueModels.includes(props.modelFilter)) {
+    if (props.modelFilter && uniqueModels.length > 0 && !uniqueModels.includes(props.modelFilter)) {
       props.onModelFilterChange('')
     }
   }, [props.modelFilter, uniqueModels, props.onModelFilterChange])
 
+  // Prune selectedTaskIds that are no longer visible.
+  useEffect(() => {
+    if (!batchMode) return
+    const visible = new Set(props.filteredTasks.map((t) => t.id))
+    setSelectedTaskIds((prev) => {
+      let changed = false
+      const next = new Set<string>()
+      for (const id of prev) {
+        if (visible.has(id)) next.add(id)
+        else changed = true
+      }
+      return changed ? next : prev
+    })
+  }, [batchMode, props.filteredTasks])
+
   useEffect(() => {
     return () => {
       if (confirmTimerRef.current !== null) window.clearTimeout(confirmTimerRef.current)
+      if (cleanupTimerRef.current !== null) window.clearTimeout(cleanupTimerRef.current)
+      if (batchConfirmTimerRef.current !== null) window.clearTimeout(batchConfirmTimerRef.current)
     }
   }, [])
 
@@ -89,6 +146,60 @@ export function GalleryView(props: Props) {
     if (confirmTimerRef.current !== null) window.clearTimeout(confirmTimerRef.current)
     confirmTimerRef.current = window.setTimeout(() => setConfirmDeleteId(''), 3500)
   }
+
+  const armCleanupFailed = async () => {
+    if (batchBusy) return
+    if (confirmCleanup) {
+      if (cleanupTimerRef.current !== null) window.clearTimeout(cleanupTimerRef.current)
+      setConfirmCleanup(false)
+      setBatchBusy(true)
+      try {
+        await props.onCleanupFailed()
+      } finally {
+        setBatchBusy(false)
+      }
+      return
+    }
+    setConfirmCleanup(true)
+    if (cleanupTimerRef.current !== null) window.clearTimeout(cleanupTimerRef.current)
+    cleanupTimerRef.current = window.setTimeout(() => setConfirmCleanup(false), 3500)
+  }
+
+  const armBatchDelete = async () => {
+    if (batchBusy || selectedTaskIds.size === 0) return
+    if (confirmBatchDelete) {
+      if (batchConfirmTimerRef.current !== null) window.clearTimeout(batchConfirmTimerRef.current)
+      setConfirmBatchDelete(false)
+      setBatchBusy(true)
+      try {
+        await props.onBatchDeleteTasks(Array.from(selectedTaskIds))
+        setSelectedTaskIds(new Set())
+        setBatchMode(false)
+      } finally {
+        setBatchBusy(false)
+      }
+      return
+    }
+    setConfirmBatchDelete(true)
+    if (batchConfirmTimerRef.current !== null) window.clearTimeout(batchConfirmTimerRef.current)
+    batchConfirmTimerRef.current = window.setTimeout(() => setConfirmBatchDelete(false), 3500)
+  }
+
+  const toggleSelectTask = (id: string) => {
+    setConfirmBatchDelete(false)
+    setSelectedTaskIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  const storageTooltip = props.storageUsage
+    ? `生成图 ${formatBytes(props.storageUsage.outputsBytes)} · 参考图 ${formatBytes(
+        props.storageUsage.uploadsBytes + props.storageUsage.refsBytes,
+      )} · 导出 ${formatBytes(props.storageUsage.exportsBytes)} · 数据库 ${formatBytes(props.storageUsage.dbBytes)}`
+    : ''
 
   return (
     <section className="gallery-main">
@@ -117,6 +228,11 @@ export function GalleryView(props: Props) {
             <span className="chip chip-muted">
               任务 {props.stats.totalTasks} · 进行中 {props.stats.runningTasks} · 出图 {props.stats.totalImages}
             </span>
+            {props.storageUsage && (
+              <span className="chip chip-muted" title={storageTooltip}>
+                存储 {formatBytes(props.storageUsage.totalBytes)}
+              </span>
+            )}
           </div>
 
           <div className="filter-tabs">
@@ -158,7 +274,68 @@ export function GalleryView(props: Props) {
               ))}
             </select>
           )}
+          <div className="inline-row">
+            {props.stats.failedTasks > 0 && (
+              <button
+                type="button"
+                className={`btn-ghost btn-xs danger-text ${confirmCleanup ? 'confirm-danger' : ''}`}
+                disabled={batchBusy}
+                onClick={() => void armCleanupFailed()}
+                title="清理所有失败、已取消、已中断的任务及其本地缓存"
+              >
+                {confirmCleanup ? `确认清理 ${props.stats.failedTasks} 条？` : `清理失败 (${props.stats.failedTasks})`}
+              </button>
+            )}
+            {props.filteredTasks.length > 0 && (
+              <button
+                type="button"
+                className={batchMode ? 'btn-primary btn-xs' : 'btn-ghost btn-xs'}
+                onClick={() => {
+                  setBatchMode((v) => !v)
+                  setSelectedTaskIds(new Set())
+                  setConfirmBatchDelete(false)
+                }}
+              >
+                {batchMode ? '退出批量' : '批量管理'}
+              </button>
+            )}
+          </div>
         </div>
+
+        {batchMode && (
+          <div className="batch-bar">
+            <span className="muted-sm">已选 {selectedTaskIds.size} / {props.filteredTasks.length} 条任务</span>
+            <div className="inline-row">
+              <button
+                type="button"
+                className="btn-ghost btn-xs"
+                onClick={() => setSelectedTaskIds(new Set(props.filteredTasks.map((t) => t.id)))}
+              >
+                全选当前
+              </button>
+              <button
+                type="button"
+                className="btn-ghost btn-xs"
+                onClick={() => {
+                  setSelectedTaskIds(new Set())
+                  setConfirmBatchDelete(false)
+                }}
+              >
+                清空选择
+              </button>
+              <button
+                type="button"
+                className={`btn-secondary btn-xs danger-text ${confirmBatchDelete ? 'confirm-danger' : ''}`}
+                disabled={batchBusy || selectedTaskIds.size === 0}
+                onClick={() => void armBatchDelete()}
+              >
+                {confirmBatchDelete
+                  ? `确认删除 ${selectedTaskIds.size} 条？`
+                  : `删除所选 (${selectedTaskIds.size})`}
+              </button>
+            </div>
+          </div>
+        )}
       </header>
 
       <div className="gallery-scroll">
@@ -172,6 +349,8 @@ export function GalleryView(props: Props) {
             {props.filteredTasks.map((task) => {
               const isActive = task.status === 'queued' || task.status === 'running'
               const isBusy = props.busyTaskIds.has(task.id)
+              const failedCount = task.status === 'partial_failed' ? task.results.filter((r) => !r.ok).length : 0
+              const elapsedText = isActive ? formatElapsed(task.startedAt || task.createdAt, nowMs) : ''
               const sizeDesc =
                 task.params?.customSize ||
                 (task.params?.ratio && task.params.ratio !== 'auto' ? task.params.ratio : '自动尺寸')
@@ -183,9 +362,21 @@ export function GalleryView(props: Props) {
                 <article key={task.id} className={`task-card status-${task.status}`}>
                   <div className="task-card-head">
                     <div className="task-meta">
+                      {batchMode && (
+                        <input
+                          type="checkbox"
+                          className="task-check"
+                          checked={selectedTaskIds.has(task.id)}
+                          onChange={() => toggleSelectTask(task.id)}
+                          aria-label={`选择任务 ${task.id}`}
+                        />
+                      )}
                       <span className={`badge badge-${task.status}`}>
                         {STATUS_LABELS[task.status] || task.status}
                       </span>
+                      {elapsedText && (
+                        <span className="badge badge-neutral elapsed-pill">已耗时 {elapsedText}</span>
+                      )}
                       <span className="badge badge-neutral">
                         {task.mode === 'image-to-image' ? `图生图 (${task.references.length} 参考图)` : '文生图'}
                       </span>
@@ -210,6 +401,17 @@ export function GalleryView(props: Props) {
                       >
                         复用参数
                       </button>
+                      {failedCount > 0 && (
+                        <button
+                          type="button"
+                          className="btn-ghost btn-xs"
+                          disabled={isBusy}
+                          onClick={() => props.onRetryFailedTask(task.id)}
+                          title={`仅重新生成失败的 ${failedCount} 张`}
+                        >
+                          补跑失败 ({failedCount})
+                        </button>
+                      )}
                       {isActive ? (
                         <button
                           type="button"
@@ -252,6 +454,8 @@ export function GalleryView(props: Props) {
                           src={withTokenQuery(`api/tasks/${encodeURIComponent(task.id)}/refs/${ref.index}`)}
                           alt={ref.originalName}
                           title={ref.originalName}
+                          loading="lazy"
+                          decoding="async"
                           crossOrigin="anonymous"
                         />
                       ))}
@@ -281,6 +485,7 @@ export function GalleryView(props: Props) {
                                 src={withTokenQuery(res.imageUrl)}
                                 alt={`结果 #${res.index + 1}`}
                                 loading="lazy"
+                                decoding="async"
                                 crossOrigin="anonymous"
                               />
                               <div className="result-overlay">
@@ -321,7 +526,12 @@ export function GalleryView(props: Props) {
                               <>
                                 <div className="mini-spinner" />
                                 <span className="muted-sm">
-                                  #{res.index + 1} {res.status === 'running' ? '正在绘制…' : '排队中…'}
+                                  #{res.index + 1}{' '}
+                                  {res.status === 'running'
+                                    ? elapsedText
+                                      ? `正在绘制 · ${elapsedText}`
+                                      : '正在绘制…'
+                                    : '排队中…'}
                                 </span>
                               </>
                             ) : (
@@ -338,6 +548,19 @@ export function GalleryView(props: Props) {
                 </article>
               )
             })}
+
+            {props.hasMore && (
+              <div className="load-more-wrap">
+                <button
+                  type="button"
+                  className="btn-secondary btn-sm"
+                  disabled={props.loadingMore}
+                  onClick={props.onLoadMore}
+                >
+                  {props.loadingMore ? '正在加载更多历史…' : '加载更多历史记录'}
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>

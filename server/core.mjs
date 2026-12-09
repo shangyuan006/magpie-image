@@ -170,8 +170,11 @@ export async function createWorkbenchServer({
     });
   }
 
-  function startListeningWithBackoff(targetPort, attempt = 0, gen = ++bindGen) {
-    if (closed || gen !== bindGen) return;
+  function startListeningWithBackoff(targetPort, attempt = 0, gen = ++bindGen, onFirstAttemptDone = null) {
+    if (closed || gen !== bindGen) {
+      onFirstAttemptDone?.(false);
+      return;
+    }
     clearTimeout(retryTimer);
     desiredPort = safeTargetPort(targetPort);
 
@@ -179,17 +182,20 @@ export async function createWorkbenchServer({
       .then(async ({ srv, boundPort }) => {
         if (closed || gen !== bindGen) {
           await closeHttpServer(srv);
+          onFirstAttemptDone?.(false);
           return;
         }
         const prev = server;
         server = srv;
         currentPort = boundPort;
         runBootRecoveryOnce();
+        onFirstAttemptDone?.(true);
         if (prev && prev !== srv) {
           await closeHttpServer(prev);
         }
       })
       .catch((err) => {
+        onFirstAttemptDone?.(false);
         if (closed || gen !== bindGen) return;
         const delay = Math.min(5000, 250 * 2 ** Math.min(attempt, 5));
         if (err?.code === "EADDRINUSE") {
@@ -224,7 +230,15 @@ export async function createWorkbenchServer({
     },
 
     startInBackground(initialPort = currentPort) {
-      startListeningWithBackoff(initialPort, 0);
+      return new Promise((resolve) => {
+        let settled = false;
+        const done = (bound) => {
+          if (settled) return;
+          settled = true;
+          resolve(Boolean(bound));
+        };
+        startListeningWithBackoff(initialPort, 0, ++bindGen, done);
+      });
     },
 
     async close() {

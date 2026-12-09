@@ -112,6 +112,39 @@ function writeAtomic(targetPath, bytes) {
   }
 }
 
+async function dirSizeBytes(dirPath) {
+  let total = 0;
+  let entries;
+  try {
+    entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  for (const ent of entries) {
+    const full = path.join(dirPath, ent.name);
+    if (ent.isDirectory()) {
+      total += await dirSizeBytes(full);
+    } else if (ent.isFile()) {
+      try {
+        const st = await fs.promises.stat(full);
+        total += st.size;
+      } catch {
+        // ignore concurrent deletion
+      }
+    }
+  }
+  return total;
+}
+
+async function fileSizeBytes(filePath) {
+  try {
+    const st = await fs.promises.stat(filePath);
+    return st.isFile() ? st.size : 0;
+  } catch {
+    return 0;
+  }
+}
+
 export function createStorage(dataDir) {
   const rootDir = path.resolve(dataDir);
   const uploadsDir = path.join(rootDir, "uploads");
@@ -261,9 +294,12 @@ export function createStorage(dataDir) {
       }
     },
 
-    exportOutputImage({ relPath, mime, prompt, taskId, index }) {
+    async exportOutputImage({ relPath, mime, prompt, taskId, index }) {
       const srcAbs = resolveInside(outputsDir, relPath);
-      if (!fs.existsSync(srcAbs)) {
+      try {
+        const st = await fs.promises.stat(srcAbs);
+        if (!st.isFile()) throw new Error("not file");
+      } catch {
         const err = new Error("原图文件不存在");
         err.status = 404;
         throw err;
@@ -273,10 +309,31 @@ export function createStorage(dataDir) {
       const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
       const exportName = `${stamp}_${slug}_${taskId.slice(-6)}_${index + 1}.${ext}`;
       const destAbs = resolveInside(exportsDir, exportName);
-      fs.copyFileSync(srcAbs, destAbs);
+      await fs.promises.copyFile(srcAbs, destAbs);
       return {
         fileName: exportName,
         path: destAbs,
+      };
+    },
+
+    async getUsage() {
+      const [outputsBytes, uploadsBytes, refsBytes, exportsBytes, dbMain, dbWal, dbShm] = await Promise.all([
+        dirSizeBytes(outputsDir),
+        dirSizeBytes(uploadsDir),
+        dirSizeBytes(refsDir),
+        dirSizeBytes(exportsDir),
+        fileSizeBytes(path.join(rootDir, "workbench.sqlite")),
+        fileSizeBytes(path.join(rootDir, "workbench.sqlite-wal")),
+        fileSizeBytes(path.join(rootDir, "workbench.sqlite-shm")),
+      ]);
+      const dbBytes = dbMain + dbWal + dbShm;
+      return {
+        totalBytes: outputsBytes + uploadsBytes + refsBytes + exportsBytes + dbBytes,
+        outputsBytes,
+        uploadsBytes,
+        refsBytes,
+        exportsBytes,
+        dbBytes,
       };
     },
   };

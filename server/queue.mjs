@@ -1,10 +1,12 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import { MAX_REFERENCE_IMAGES } from "./storage.mjs";
 
 const MAX_ACTIVE_TASKS = 2;
 const MAX_TOTAL_COUNT = 12;
 const MAX_PER_TASK_CONCURRENCY = 4;
 const MAX_SSE_CLIENTS = 32;
+const SNAPSHOT_LIMIT = 40;
 const DEFAULT_IMAGE_TIMEOUT_MS = 10 * 60 * 1000;
 
 function clampInt(value, min, max, fallback) {
@@ -73,9 +75,11 @@ export function createTaskQueue({ db, storage, magpie, imageTimeoutMs = DEFAULT_
   }
 
   function snapshotPayload() {
+    const page = db.listTasksPage({ limit: SNAPSHOT_LIMIT });
     return {
       seq,
-      tasks: db.listTasks({ limit: 80 }),
+      tasks: page.tasks,
+      hasMore: page.hasMore,
       stats: db.getStats(),
     };
   }
@@ -196,11 +200,18 @@ export function createTaskQueue({ db, storage, magpie, imageTimeoutMs = DEFAULT_
     activeControllers.set(task.id, controller);
 
     try {
-      const inputImages = (task.references || []).map((ref) => ({
-        originalName: ref.originalName,
-        mime: ref.mime,
-        absPath: storage.resolveRefPath(ref.relPath),
-      }));
+      const inputImages = await Promise.all(
+        (task.references || []).map(async (ref) => {
+          const absPath = storage.resolveRefPath(ref.relPath);
+          const bytes = await fs.promises.readFile(absPath);
+          return {
+            originalName: ref.originalName,
+            mime: ref.mime,
+            absPath,
+            bytes,
+          };
+        }),
+      );
 
       if (isGone(task.id)) return;
       db.updateTask(task.id, { stage: "generating", progress: 12 });
@@ -359,7 +370,10 @@ export function createTaskQueue({ db, storage, magpie, imageTimeoutMs = DEFAULT_
       references = storage.snapshotReferences(id, sources);
     }
 
-    const customSize = String(input.customSize || "").trim();
+    const customSize = String(input.customSize || "")
+      .trim()
+      .replace(/[*×X]/g, "x")
+      .replace(/\s+/g, "");
     if (customSize && !/^\d{2,5}x\d{2,5}$/i.test(customSize)) {
       throw new Error("自定义尺寸格式应为 宽x高，例如 1536x1024");
     }
@@ -433,12 +447,24 @@ export function createTaskQueue({ db, storage, magpie, imageTimeoutMs = DEFAULT_
       return createTaskInternal(input, []);
     },
 
-    retryTask(id) {
+    retryTask(id, { failedOnly = false } = {}) {
       const old = db.getTask(id);
       if (!old) {
         const err = new Error("任务不存在");
         err.status = 404;
         throw err;
+      }
+      let nextCount = old.count;
+      let nextConcurrency = old.concurrency;
+      if (failedOnly) {
+        const failedCount = (old.results || []).filter((r) => !r.ok).length;
+        if (failedCount <= 0) {
+          const err = new Error("该任务没有需要补跑的失败图片");
+          err.status = 400;
+          throw err;
+        }
+        nextCount = failedCount;
+        nextConcurrency = Math.min(old.concurrency || 2, failedCount);
       }
       return createTaskInternal(
         {
@@ -452,8 +478,8 @@ export function createTaskQueue({ db, storage, magpie, imageTimeoutMs = DEFAULT_
           background: old.params?.background,
           outputFormat: old.params?.outputFormat,
           extra: old.params?.extra,
-          count: old.count,
-          concurrency: old.concurrency,
+          count: nextCount,
+          concurrency: nextConcurrency,
         },
         old.references || [],
       );
@@ -520,6 +546,35 @@ export function createTaskQueue({ db, storage, magpie, imageTimeoutMs = DEFAULT_
       broadcast("task:delete", { id, stats: db.getStats() });
       if (!ctrl) deletedTaskIds.delete(id);
       return deleted;
+    },
+
+    deleteTasks(ids) {
+      const uniqueIds = Array.from(
+        new Set((Array.isArray(ids) ? ids : []).map((x) => String(x || "").trim()).filter(Boolean)),
+      ).slice(0, 200);
+      let deletedCount = 0;
+      for (const id of uniqueIds) {
+        deletedTaskIds.add(id);
+        const ctrl = activeControllers.get(id);
+        if (ctrl) ctrl.abort();
+        const deleted = db.deleteTask(id);
+        if (deleted) {
+          storage.deleteOutputFiles(deleted.results.map((r) => r.relPath));
+          storage.deleteTaskReferences(id);
+          deletedCount += 1;
+        }
+        if (!ctrl) deletedTaskIds.delete(id);
+      }
+      const stats = db.getStats();
+      if (deletedCount > 0) {
+        broadcast("snapshot", snapshotPayload());
+      }
+      return { deletedCount, stats };
+    },
+
+    cleanupFailedTasks() {
+      const ids = db.listFailedTaskIds();
+      return this.deleteTasks(ids);
     },
 
     async close() {

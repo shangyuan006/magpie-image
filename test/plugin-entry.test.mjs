@@ -42,22 +42,11 @@ test("Magpie plugin entrypoint ignores boolean input.magpie.option(), enforces o
   const elapsed = Date.now() - started;
 
   assert.deepEqual(hooks, {});
-  assert.ok(elapsed < 1000, `plugin entrypoint should return fast, took ${elapsed}ms`);
+  assert.ok(elapsed < 2500, `plugin entrypoint should return fast, took ${elapsed}ms`);
 
-  let ok = false;
-  const deadline = Date.now() + 5000;
-  while (Date.now() < deadline) {
-    try {
-      const res = await fetch(`http://127.0.0.1:${port}/api/health`);
-      if (res.ok) {
-        ok = true;
-        break;
-      }
-    } catch {
-      await new Promise((r) => setTimeout(r, 60));
-    }
-  }
-  assert.equal(ok, true, "background service should become healthy on options.port");
+  // Port MUST already be bound upon return (no first-open 502 flash).
+  const firstHealth = await fetch(`http://127.0.0.1:${port}/api/health`);
+  assert.equal(firstHealth.status, 200, "service should be healthy immediately after pluginEntry resolves");
 
   // Forged >= 16-char token MUST be rejected with 401
   const forged = await fetch(`http://127.0.0.1:${port}/api/stats`, {

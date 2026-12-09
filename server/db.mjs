@@ -291,9 +291,12 @@ export async function openDatabase(dataDir) {
       const clean = {};
       for (const [k, v] of Object.entries(patch)) {
         if (!PREFERENCE_KEYS.has(k)) continue;
-        if (k === "count" || k === "concurrency") {
+        if (k === "count") {
           const n = Number(v);
-          if (Number.isFinite(n)) clean[k] = Math.floor(n);
+          if (Number.isFinite(n)) clean[k] = Math.max(1, Math.min(12, Math.floor(n)));
+        } else if (k === "concurrency") {
+          const n = Number(v);
+          if (Number.isFinite(n)) clean[k] = Math.max(1, Math.min(4, Math.floor(n)));
         } else if (typeof v === "string") {
           clean[k] = v.slice(0, 4096);
         }
@@ -444,8 +447,17 @@ export async function openDatabase(dataDir) {
       return hydrateTask(row, null);
     },
 
-    listTasks({ limit = 60, activeOnly = false, favoriteOnly = false, mode = "", model = "", q = "" } = {}) {
-      if (closed) return [];
+    listTasksPage({
+      limit = 40,
+      activeOnly = false,
+      favoriteOnly = false,
+      mode = "",
+      model = "",
+      q = "",
+      beforeCreatedAt = "",
+      beforeId = "",
+    } = {}) {
+      if (closed) return { tasks: [], hasMore: false };
       const clauses = [];
       const params = [];
       if (activeOnly) {
@@ -467,14 +479,25 @@ export async function openDatabase(dataDir) {
         const like = `%${q}%`;
         params.push(like, like);
       }
+      if (beforeCreatedAt) {
+        if (beforeId) {
+          clauses.push("(created_at < ? OR (created_at = ? AND id < ?))");
+          params.push(beforeCreatedAt, beforeCreatedAt, beforeId);
+        } else {
+          clauses.push("created_at < ?");
+          params.push(beforeCreatedAt);
+        }
+      }
       const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
-      const safeLimit = Math.max(1, Math.min(200, Number(limit) || 60));
-      const rows = conn.all(
-        `SELECT * FROM tasks ${where} ORDER BY created_at DESC LIMIT ?`,
+      const safeLimit = Math.max(1, Math.min(200, Number(limit) || 40));
+      const rawRows = conn.all(
+        `SELECT * FROM tasks ${where} ORDER BY created_at DESC, id DESC LIMIT ?`,
         ...params,
-        safeLimit,
+        safeLimit + 1,
       );
-      if (rows.length === 0) return [];
+      const hasMore = rawRows.length > safeLimit;
+      const rows = hasMore ? rawRows.slice(0, safeLimit) : rawRows;
+      if (rows.length === 0) return { tasks: [], hasMore: false };
       const placeholders = rows.map(() => "?").join(",");
       const resultRows = conn.all(
         `SELECT * FROM task_results WHERE task_id IN (${placeholders}) ORDER BY idx ASC`,
@@ -486,7 +509,28 @@ export async function openDatabase(dataDir) {
         list.push(hydrateResult(rr));
         map.set(rr.task_id, list);
       }
-      return rows.map((row) => hydrateTask(row, map));
+      return {
+        tasks: rows.map((row) => hydrateTask(row, map)),
+        hasMore,
+      };
+    },
+
+    listTasks(opts = {}) {
+      return this.listTasksPage({ limit: 60, ...opts }).tasks;
+    },
+
+    listTaskModels() {
+      if (closed) return [];
+      return conn
+        .all("SELECT DISTINCT model FROM tasks WHERE model != '' ORDER BY model ASC")
+        .map((r) => r.model);
+    },
+
+    listFailedTaskIds() {
+      if (closed) return [];
+      return conn
+        .all("SELECT id FROM tasks WHERE status IN ('failed', 'cancelled', 'interrupted')")
+        .map((r) => r.id);
     },
 
     claimNextQueuedTask() {
@@ -631,7 +675,7 @@ export async function openDatabase(dataDir) {
 
     getStats() {
       if (closed) {
-        return { totalTasks: 0, runningTasks: 0, succeededTasks: 0, failedTasks: 0, totalImages: 0 };
+        return { totalTasks: 0, runningTasks: 0, succeededTasks: 0, failedTasks: 0, totalImages: 0, models: [] };
       }
       const row = conn.get(`
         SELECT
@@ -648,6 +692,7 @@ export async function openDatabase(dataDir) {
         succeededTasks: Number(row?.succeeded_tasks || 0),
         failedTasks: Number(row?.failed_tasks || 0),
         totalImages: Number(img?.total_images || 0),
+        models: this.listTaskModels(),
       };
     },
 

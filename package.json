@@ -17,6 +17,11 @@
   },
   "magpie": {
     "name": "Image Workbench",
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PGRlZnM+PGxpbmVhckdyYWRpZW50IGlkPSJnIiB4MT0iMCIgeTE9IjAiIHgyPSIxIiB5Mj0iMSI+PHN0b3Agb2Zmc2V0PSIwJSIgc3RvcC1jb2xvcj0iIzYzNjZmMSIvPjxzdG9wIG9mZnNldD0iMTAwJSIgc3RvcC1jb2xvcj0iI2VjNDg5OSIvPjwvbGluZWFyR3JhZGllbnQ+PC9kZWZzPjxyZWN0IHdpZHRoPSI2NCIgaGVpZ2h0PSI2NCIgcng9IjE2IiBmaWxsPSJ1cmwoI2cpIi8+PHJlY3QgeD0iMTMiIHk9IjE2IiB3aWR0aD0iMzgiIGhlaWdodD0iMzIiIHJ4PSI2IiBmaWxsPSJub25lIiBzdHJva2U9IiNmZmYiIHN0cm9rZS13aWR0aD0iMy42Ii8+PGNpcmNsZSBjeD0iMjQiIGN5PSIyNi41IiByPSIzLjQiIGZpbGw9IiNmZmYiLz48cGF0aCBkPSJNMTUuNSA0Mi41IDI2IDMyLjVhMi40IDIuNCAwIDAgMSAzLjMuMWw2LjQgNi4yIDQuNi00LjJhMi40IDIuNCAwIDAgMSAzLjIuMWw1IDQuOCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmIiBzdHJva2Utd2lkdGg9IjMuNiIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIi8+PC9zdmc+",
+    "summary": {
+      "en": "Sidebar AI image workbench reusing Magpie gateway models: text-to-image, multi-reference editing, presets, gallery and prompt assistant.",
+      "zh": "复用 Magpie 网关模型的侧边栏 AI 生图工作台：文生图、多图编辑、参数预设、历史画廊与提示词助手。"
+    },
     "page": {
       "title": "Image Studio",
       "titles": {

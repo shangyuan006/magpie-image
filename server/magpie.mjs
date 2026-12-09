@@ -301,11 +301,13 @@ export function createMagpieClient({ getBaseUrl, getGatewayKey }) {
         }
         const endpoint = `${baseUrl()}/v1/images/edits`;
         if (hasNonStringExtra(extra)) {
-          const images = req.inputImages.map((img) => {
-            const bytes = fs.readFileSync(img.absPath);
-            const mime = detectImageMime(bytes) || img.mime || "image/png";
-            return `data:${mime};base64,${bytes.toString("base64")}`;
-          });
+          const images = await Promise.all(
+            req.inputImages.map(async (img) => {
+              const bytes = Buffer.isBuffer(img.bytes) ? img.bytes : await fs.promises.readFile(img.absPath);
+              const mime = detectImageMime(bytes) || img.mime || "image/png";
+              return `data:${mime};base64,${bytes.toString("base64")}`;
+            }),
+          );
           const body = { ...extra, ...commonFields, images };
           res = await fetch(
             endpoint,
@@ -326,7 +328,7 @@ export function createMagpieClient({ getBaseUrl, getGatewayKey }) {
           }
           for (let i = 0; i < req.inputImages.length; i += 1) {
             const img = req.inputImages[i];
-            const bytes = fs.readFileSync(img.absPath);
+            const bytes = Buffer.isBuffer(img.bytes) ? img.bytes : await fs.promises.readFile(img.absPath);
             const mime = detectImageMime(bytes) || img.mime || "image/png";
             const fileName = img.originalName || `ref-${i + 1}.${extensionFromMime(mime)}`;
             form.append("image[]", new Blob([bytes], { type: mime }), path.basename(fileName));

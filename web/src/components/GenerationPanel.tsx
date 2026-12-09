@@ -69,6 +69,7 @@ interface Props {
   onExtraJsonChange: (v: string) => void
   onUploadFiles: (files: File[]) => void
   onToggleUploadSelect: (id: string) => void
+  onMoveUploadSelect: (id: string, delta: -1 | 1) => void
   onDeleteUpload: (id: string) => void
   onClearSelectedUploads: () => void
   onRefreshModels: () => void
@@ -97,7 +98,9 @@ export function GenerationPanel(props: Props) {
     setConcDraft(String(props.concurrency))
   }, [props.concurrency])
 
-  const hasCustomSize = Boolean(props.customSize.trim())
+  const trimmedCustomSize = props.customSize.trim()
+  const hasCustomSize = Boolean(trimmedCustomSize)
+  const customSizeInvalid = hasCustomSize && !/^\d{2,5}x\d{2,5}$/i.test(trimmedCustomSize)
   const isTransparent = props.background === 'transparent'
   const isEditMode = props.mode === 'image-to-image'
 
@@ -105,7 +108,9 @@ export function GenerationPanel(props: Props) {
     e.preventDefault()
     e.stopPropagation()
     setDragActive(false)
-    const files = Array.from(e.dataTransfer.files || []).filter((f) => f.type.startsWith('image/'))
+    const files = Array.from(e.dataTransfer.files || []).filter(
+      (f) => f.type.startsWith('image/') || (!f.type && /\.(png|jpe?g|webp|gif|avif)$/i.test(f.name)),
+    )
     if (files.length > 0) props.onUploadFiles(files)
   }
 
@@ -223,9 +228,33 @@ export function GenerationPanel(props: Props) {
                       <img
                         src={withTokenQuery(up.imageUrl)}
                         alt={up.originalName}
+                        loading="lazy"
+                        decoding="async"
                         crossOrigin="anonymous"
                       />
                       {selected && <span className="ref-order">{selectedIdx + 1}</span>}
+                      {selected && props.selectedUploadIds.length > 1 && (
+                        <div className="ref-order-controls" onClick={(e) => e.stopPropagation()}>
+                          <button
+                            type="button"
+                            className="ref-move"
+                            title="前移参考图顺序"
+                            disabled={selectedIdx === 0}
+                            onClick={() => props.onMoveUploadSelect(up.id, -1)}
+                          >
+                            ‹
+                          </button>
+                          <button
+                            type="button"
+                            className="ref-move"
+                            title="后移参考图顺序"
+                            disabled={selectedIdx === props.selectedUploadIds.length - 1}
+                            onClick={() => props.onMoveUploadSelect(up.id, 1)}
+                          >
+                            ›
+                          </button>
+                        </div>
+                      )}
                       <button
                         type="button"
                         className="ref-remove"
@@ -306,11 +335,15 @@ export function GenerationPanel(props: Props) {
               <span className="sub-label">自定义像素 (WxH)</span>
               <input
                 type="text"
-                className="text-input"
+                className={`text-input ${customSizeInvalid ? 'input-warn' : ''}`}
                 value={props.customSize}
-                onChange={(e) => props.onCustomSizeChange(e.target.value)}
+                onChange={(e) => props.onCustomSizeChange(e.target.value.replace(/[*×X]/g, 'x'))}
+                onBlur={() => props.onCustomSizeChange(props.customSize.trim().replace(/[*×X]/g, 'x').replace(/\s+/g, ''))}
                 placeholder="如 1536x1024"
               />
+              {customSizeInvalid && (
+                <span className="field-warn-text">格式应为 宽x高（如 1536x1024）</span>
+              )}
             </div>
           </div>
         </div>

@@ -1161,6 +1161,77 @@ button:disabled {
   color: #fff;
 }
 
+/* Reference reorder micro controls */
+.ref-order-controls {
+  position: absolute;
+  left: 3px;
+  right: 3px;
+  bottom: 3px;
+  display: flex;
+  justify-content: space-between;
+  pointer-events: none;
+}
+
+.ref-move {
+  pointer-events: auto;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border-radius: 4px;
+  border: none;
+  background: rgba(15, 23, 42, 0.78);
+  color: #fff;
+  font-size: 12px;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+}
+
+.ref-move:disabled {
+  opacity: 0.35;
+}
+
+.input-warn {
+  border-color: var(--red) !important;
+}
+
+.field-warn-text {
+  display: block;
+  margin-top: 3px;
+  font-size: 11px;
+  color: var(--red);
+}
+
+.batch-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--accent-soft);
+  border: 1px solid var(--line);
+}
+
+.task-check {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.elapsed-pill {
+  font-variant-numeric: tabular-nums;
+}
+
+.load-more-wrap {
+  display: flex;
+  justify-content: center;
+  padding: 6px 0 18px;
+}
+
 /* Responsive narrow window / mobile */
 @media (max-width: 920px) {
   .studio-layout {

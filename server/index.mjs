@@ -2,14 +2,17 @@ import os from "node:os";
 import path from "node:path";
 import { createWorkbenchServer, DEFAULT_PORT, parsePort } from "./core.mjs";
 
+const INITIAL_BIND_WAIT_MS = 2500;
+
 let activeInstance = null;
 let activeCleanup = null;
 let bootChain = Promise.resolve();
 
 // Magpie OpenCode-compatible plugin entrypoint (called by magpie/internal/plugin/host.js).
 // IMPORTANT: Keep ONLY a default export here — host.js invokes every exported function
-// in alphabetical order. Must never block loadWait (20s): queues serialized background
-// boot and returns immediately.
+// in alphabetical order. Awaits initial bind briefly (up to 2.5s, well under 20s loadWait)
+// so first-open redirects do not flash Magpie's 502 retry screen, while still falling back
+// to background backoff if an old host is retiring on the port.
 export default async function magpieImageWorkbenchPlugin(input, options = {}) {
   const baseDir = input?.directory || path.join(os.homedir(), ".config", "magpie");
   const dataDir = path.join(baseDir, "image-workbench");
@@ -19,7 +22,7 @@ export default async function magpieImageWorkbenchPlugin(input, options = {}) {
     input?.client?.app?.log?.({ level, service: "magpie-image-workbench", message });
   };
 
-  bootChain = bootChain.then(async () => {
+  const currentBoot = (bootChain = bootChain.then(async () => {
     try {
       if (activeCleanup) {
         activeCleanup();
@@ -36,7 +39,6 @@ export default async function magpieImageWorkbenchPlugin(input, options = {}) {
         getOption: (key) => options?.[key],
       });
       activeInstance = instance;
-      instance.startInBackground(initialPort);
 
       const shutdown = () => {
         if (activeInstance === instance) {
@@ -52,10 +54,25 @@ export default async function magpieImageWorkbenchPlugin(input, options = {}) {
       activeCleanup = () => {
         process.off("beforeExit", shutdown);
       };
+
+      await instance.startInBackground(initialPort);
     } catch (err) {
       log("error", err instanceof Error ? err.message : String(err));
     }
-  });
+  }));
+
+  let timer = null;
+  try {
+    await Promise.race([
+      currentBoot,
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, INITIAL_BIND_WAIT_MS);
+        if (typeof timer.unref === "function") timer.unref();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 
   return {};
 }

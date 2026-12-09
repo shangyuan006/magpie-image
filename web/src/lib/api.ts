@@ -7,6 +7,7 @@ import type {
   PromptSession,
   ReferenceUpload,
   Stats,
+  StorageUsage,
   Task,
   TaskResult,
 } from '../types'
@@ -239,7 +240,22 @@ export const api = {
     return requestJson<{ ok: boolean }>(`api/uploads/${encodeURIComponent(id)}`, { method: 'DELETE' })
   },
 
-  listTasks(params: { limit?: number; active?: boolean; favorite?: boolean; mode?: string; model?: string; q?: string } = {}) {
+  getStorageUsage() {
+    return requestJson<{ ok: boolean; usage: StorageUsage }>('api/storage')
+  },
+
+  listTasks(
+    params: {
+      limit?: number
+      active?: boolean
+      favorite?: boolean
+      mode?: string
+      model?: string
+      q?: string
+      beforeCreatedAt?: string
+      beforeId?: string
+    } = {},
+  ) {
     const qs = new URLSearchParams()
     if (params.limit) qs.set('limit', String(params.limit))
     if (params.active) qs.set('active', '1')
@@ -247,8 +263,10 @@ export const api = {
     if (params.mode) qs.set('mode', params.mode)
     if (params.model) qs.set('model', params.model)
     if (params.q) qs.set('q', params.q)
+    if (params.beforeCreatedAt) qs.set('beforeCreatedAt', params.beforeCreatedAt)
+    if (params.beforeId) qs.set('beforeId', params.beforeId)
     const suffix = qs.toString() ? `?${qs.toString()}` : ''
-    return requestJson<{ ok: boolean; tasks: Task[]; stats: Stats }>(`api/tasks${suffix}`)
+    return requestJson<{ ok: boolean; tasks: Task[]; hasMore: boolean; stats: Stats }>(`api/tasks${suffix}`)
   },
 
   createTask(payload: {
@@ -278,10 +296,28 @@ export const api = {
     })
   },
 
-  retryTask(id: string) {
+  retryTask(id: string, failedOnly = false) {
     return requestJson<{ ok: boolean; task: Task; stats: Stats }>(`api/tasks/${encodeURIComponent(id)}/retry`, {
       method: 'POST',
+      body: JSON.stringify({ failedOnly }),
     })
+  },
+
+  cleanupFailedTasks() {
+    return requestJson<{ ok: boolean; deletedCount: number; stats: Stats; usage: StorageUsage }>(
+      'api/tasks/cleanup-failed',
+      { method: 'POST' },
+    )
+  },
+
+  batchDeleteTasks(ids: string[]) {
+    return requestJson<{ ok: boolean; deletedCount: number; stats: Stats; usage: StorageUsage }>(
+      'api/tasks/batch-delete',
+      {
+        method: 'POST',
+        body: JSON.stringify({ ids }),
+      },
+    )
   },
 
   toggleFavorite(id: string, favorite: boolean) {
@@ -369,7 +405,7 @@ export const api = {
 }
 
 export interface StreamHandlers {
-  onSnapshot: (data: { tasks: Task[]; stats: Stats }) => void
+  onSnapshot: (data: { tasks: Task[]; hasMore?: boolean; stats: Stats }) => void
   onTaskUpdate: (data: { task: Task; stats: Stats }) => void
   onTaskResult: (data: { task: Task; result: TaskResult; stats: Stats }) => void
   onTaskDone: (data: { task: Task; stats: Stats }) => void
@@ -412,9 +448,9 @@ export function connectEventStream(handlers: StreamHandlers): () => void {
     pollTimer = window.setTimeout(async () => {
       if (closed || epoch !== pollEpoch) return
       try {
-        const res = await api.listTasks({ limit: 80 })
+        const res = await api.listTasks({ limit: 40 })
         if (!closed && epoch === pollEpoch) {
-          handlers.onSnapshot({ tasks: res.tasks, stats: res.stats })
+          handlers.onSnapshot({ tasks: res.tasks, hasMore: res.hasMore, stats: res.stats })
         }
       } catch {
         // retry on next tick
@@ -471,7 +507,7 @@ export function connectEventStream(handlers: StreamHandlers): () => void {
       })
     }
 
-    bind<{ tasks: Task[]; stats: Stats }>('snapshot', handlers.onSnapshot)
+    bind<{ tasks: Task[]; hasMore?: boolean; stats: Stats }>('snapshot', handlers.onSnapshot)
     bind<{ task: Task; stats: Stats }>('task:update', handlers.onTaskUpdate)
     bind<{ task: Task; result: TaskResult; stats: Stats }>('task:result', handlers.onTaskResult)
     bind<{ task: Task; stats: Stats }>('task:done', handlers.onTaskDone)

@@ -18,6 +18,7 @@ import type {
   ReferenceUpload,
   RouteGroupItem,
   Stats,
+  StorageUsage,
   Task,
   TaskResult,
 } from './types'
@@ -37,7 +38,18 @@ const EMPTY_STATS: Stats = {
 }
 
 const MAX_REFS = 8
+const PAGE_SIZE = 40
 const VALID_RATIOS = new Set(['auto', '1:1', '3:2', '2:3', '4:3', '3:4', '16:9', '9:16'])
+
+function isLikelyImageFile(file: File): boolean {
+  return file.type.startsWith('image/') || (!file.type && /\.(png|jpe?g|webp|gif|avif)$/i.test(file.name))
+}
+
+function scrollToStudioTopOnNarrow(): void {
+  if (typeof window !== 'undefined' && window.innerWidth <= 920) {
+    document.querySelector('.studio-sidebar')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }
+}
 
 function matchesGalleryFilter(
   t: Task,
@@ -78,7 +90,10 @@ export function App() {
   const [uploads, setUploads] = useState<ReferenceUpload[]>([])
   const [selectedUploadIds, setSelectedUploadIds] = useState<string[]>([])
   const [tasks, setTasks] = useState<Task[]>([])
+  const [hasMoreTasks, setHasMoreTasks] = useState(false)
+  const [loadingMore, setLoadingMore] = useState(false)
   const [stats, setStats] = useState<Stats>(EMPTY_STATS)
+  const [storageUsage, setStorageUsage] = useState<StorageUsage | null>(null)
   const [busyTaskIds, setBusyTaskIds] = useState<Set<string>>(() => new Set())
 
   const [gatewayOk, setGatewayOk] = useState<boolean | null>(null)
@@ -93,6 +108,7 @@ export function App() {
   const [searchQuery, setSearchQuery] = useState('')
   const [modelFilter, setModelFilter] = useState('')
   const [serverFilteredTasks, setServerFilteredTasks] = useState<Task[] | null>(null)
+  const [serverHasMore, setServerHasMore] = useState(false)
 
   const [lightboxKey, setLightboxKey] = useState<{ taskId: string; index: number } | null>(null)
   const [assistantOpen, setAssistantOpen] = useState(false)
@@ -138,13 +154,21 @@ export function App() {
     }
   }, [showToast])
 
+  const refreshStorage = useCallback(() => {
+    api
+      .getStorageUsage()
+      .then((res) => setStorageUsage(res.usage))
+      .catch(() => {})
+  }, [])
+
   const handleUploadFiles = useCallback(async (files: File[]) => {
-    const valid = files.filter((f) => f.type.startsWith('image/'))
+    const valid = files.filter(isLikelyImageFile)
     if (valid.length === 0) return
     setUploading(true)
     try {
       const res = await api.uploadReferences(valid.slice(0, MAX_REFS))
       setUploads((prev) => [...res.uploads, ...prev])
+      refreshStorage()
       const remaining = MAX_REFS - selectedUploadIds.length
       if (remaining <= 0) {
         showToast(`已上传 ${res.uploads.length} 张参考图；当前已选满 ${MAX_REFS} 张，请先取消部分选中`, true)
@@ -163,7 +187,7 @@ export function App() {
     } finally {
       setUploading(false)
     }
-  }, [selectedUploadIds.length, showToast])
+  }, [selectedUploadIds.length, showToast, refreshStorage])
 
   useEffect(() => {
     let cleanupStream: (() => void) | null = null
@@ -186,6 +210,7 @@ export function App() {
         })
 
       void loadModels(false)
+      refreshStorage()
 
       try {
         const [prefRes, presetRes, upRes] = await Promise.all([
@@ -238,10 +263,12 @@ export function App() {
       }
 
       cleanupStream = connectEventStream({
-        onSnapshot: ({ tasks: list, stats: st }) => {
+        onSnapshot: ({ tasks: list, hasMore, stats: st }) => {
           if (cancelled) return
           setTasks(list)
+          setHasMoreTasks(Boolean(hasMore))
           setStats(st)
+          refreshStorage()
         },
         onTaskUpdate: ({ task, stats: st }) => {
           if (cancelled) return
@@ -257,12 +284,14 @@ export function App() {
           if (cancelled) return
           upsertTask(task)
           setStats(st)
+          refreshStorage()
         },
         onTaskDelete: ({ id, stats: st }) => {
           if (cancelled) return
           setTasks((prev) => prev.filter((t) => t.id !== id))
           setServerFilteredTasks((prev) => (prev === null ? null : prev.filter((t) => t.id !== id)))
           setStats(st)
+          refreshStorage()
         },
         onConnectionChange: (s) => {
           if (!cancelled) setConnectionState(s)
@@ -275,7 +304,7 @@ export function App() {
       cancelled = true
       cleanupStream?.()
     }
-  }, [loadModels, showToast])
+  }, [loadModels, showToast, refreshStorage])
 
   useEffect(() => {
     const onDragOver = (e: DragEvent) => e.preventDefault()
@@ -317,10 +346,23 @@ export function App() {
     setMode(next.length > 0 ? 'image-to-image' : 'text-to-image')
   }
 
+  const handleMoveUploadSelect = (id: string, delta: -1 | 1) => {
+    setSelectedUploadIds((prev) => {
+      const idx = prev.indexOf(id)
+      const target = idx + delta
+      if (idx < 0 || target < 0 || target >= prev.length) return prev
+      const next = prev.slice()
+      const [item] = next.splice(idx, 1)
+      next.splice(target, 0, item)
+      return next
+    })
+  }
+
   const handleDeleteUpload = async (id: string) => {
     try {
       await api.deleteUpload(id)
       setUploads((prev) => prev.filter((u) => u.id !== id))
+      refreshStorage()
       const wasSelected = selectedUploadIds.includes(id)
       if (wasSelected) {
         const next = selectedUploadIds.filter((x) => x !== id)
@@ -491,12 +533,14 @@ export function App() {
         showToast('已复用图生图参数（原参考图不在上传区，如需沿用可直接点卡片「重试」）')
       }
     }
+    scrollToStudioTopOnNarrow()
   }
 
   const handleUseResultAsRef = async (task: Task, result: TaskResult) => {
     try {
       const res = await api.addResultAsReference(task.id, result.index)
       setUploads((prev) => [res.upload, ...prev])
+      refreshStorage()
       if (selectedUploadIds.length >= MAX_REFS) {
         showToast(`已保存到参考图列表，但当前已选满 ${MAX_REFS} 张`, true)
       } else {
@@ -504,6 +548,7 @@ export function App() {
         setMode('image-to-image')
         showToast('已将该结果图加入参考图并切换为图生图')
       }
+      scrollToStudioTopOnNarrow()
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true)
     }
@@ -534,6 +579,7 @@ export function App() {
     if (!isServerFiltered) {
       filterReqSeqRef.current += 1
       setServerFilteredTasks(null)
+      setServerHasMore(false)
       return
     }
     const seq = ++filterReqSeqRef.current
@@ -543,7 +589,7 @@ export function App() {
         filterTab === 'text' ? 'text-to-image' : filterTab === 'edit' ? 'image-to-image' : ''
       api
         .listTasks({
-          limit: 200,
+          limit: PAGE_SIZE,
           favorite: filterTab === 'favorite',
           mode: modeParam,
           model: modelFilter,
@@ -552,6 +598,7 @@ export function App() {
         .then((res) => {
           if (filterReqSeqRef.current === seq) {
             setServerFilteredTasks(res.tasks)
+            setServerHasMore(Boolean(res.hasMore))
           }
         })
         .catch(() => {
@@ -567,6 +614,78 @@ export function App() {
     }
     return tasks.filter((t) => matchesGalleryFilter(t, filterTab, modelFilter, searchQuery))
   }, [isServerFiltered, serverFilteredTasks, tasks, filterTab, modelFilter, searchQuery])
+
+  const activeHasMore = isServerFiltered ? serverHasMore : hasMoreTasks
+
+  const handleLoadMore = async () => {
+    if (loadingMore || !activeHasMore) return
+    const currentList = isServerFiltered && serverFilteredTasks !== null ? serverFilteredTasks : tasks
+    const last = currentList[currentList.length - 1]
+    if (!last) return
+    setLoadingMore(true)
+    const seq = filterReqSeqRef.current
+    try {
+      const modeParam =
+        filterTab === 'text' ? 'text-to-image' : filterTab === 'edit' ? 'image-to-image' : ''
+      const res = await api.listTasks({
+        limit: PAGE_SIZE,
+        favorite: isServerFiltered && filterTab === 'favorite',
+        mode: isServerFiltered ? modeParam : '',
+        model: isServerFiltered ? modelFilter : '',
+        q: isServerFiltered ? searchQuery.trim() : '',
+        beforeCreatedAt: last.createdAt,
+        beforeId: last.id,
+      })
+      if (isServerFiltered && filterReqSeqRef.current !== seq) return
+      const appendUnique = (prev: Task[]) => {
+        const seen = new Set(prev.map((t) => t.id))
+        const extra = res.tasks.filter((t) => !seen.has(t.id))
+        return extra.length > 0 ? [...prev, ...extra] : prev
+      }
+      if (isServerFiltered) {
+        setServerFilteredTasks((prev) => appendUnique(prev || []))
+        setServerHasMore(Boolean(res.hasMore))
+      } else {
+        setTasks(appendUnique)
+        setHasMoreTasks(Boolean(res.hasMore))
+      }
+      setStats(res.stats)
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true)
+    } finally {
+      setLoadingMore(false)
+    }
+  }
+
+  const handleCleanupFailed = async () => {
+    try {
+      const res = await api.cleanupFailedTasks()
+      setStats(res.stats)
+      setStorageUsage(res.usage)
+      if (isServerFiltered) {
+        setServerFilteredTasks((prev) =>
+          prev === null ? null : prev.filter((t) => !['failed', 'cancelled', 'interrupted'].includes(t.status)),
+        )
+      }
+      showToast(res.deletedCount > 0 ? `已清理 ${res.deletedCount} 条失败/取消记录` : '没有需要清理的失败记录')
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true)
+    }
+  }
+
+  const handleBatchDeleteTasks = async (ids: string[]) => {
+    try {
+      const res = await api.batchDeleteTasks(ids)
+      const idSet = new Set(ids)
+      setTasks((prev) => prev.filter((t) => !idSet.has(t.id)))
+      setServerFilteredTasks((prev) => (prev === null ? null : prev.filter((t) => !idSet.has(t.id))))
+      setStats(res.stats)
+      setStorageUsage(res.usage)
+      showToast(`已批量删除 ${res.deletedCount} 条任务及本地原图`)
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true)
+    }
+  }
 
   // Lightbox navigates within the currently visible (filtered) gallery entries.
   const lightboxEntries = useMemo(() => {
@@ -632,6 +751,7 @@ export function App() {
         onExtraJsonChange={setExtraJson}
         onUploadFiles={handleUploadFiles}
         onToggleUploadSelect={handleToggleUploadSelect}
+        onMoveUploadSelect={handleMoveUploadSelect}
         onDeleteUpload={handleDeleteUpload}
         onClearSelectedUploads={() => {
           setSelectedUploadIds([])
@@ -654,6 +774,9 @@ export function App() {
         allTasks={tasks}
         filteredTasks={filteredTasks}
         stats={stats}
+        storageUsage={storageUsage}
+        hasMore={activeHasMore}
+        loadingMore={loadingMore}
         filterTab={filterTab}
         searchQuery={searchQuery}
         modelFilter={modelFilter}
@@ -664,6 +787,7 @@ export function App() {
         onFilterTabChange={setFilterTab}
         onSearchChange={setSearchQuery}
         onModelFilterChange={setModelFilter}
+        onLoadMore={() => void handleLoadMore()}
         onOpenLightbox={(task, result) => setLightboxKey({ taskId: task.id, index: result.index })}
         onCancelTask={(id) =>
           void runTaskAction(id, async () => {
@@ -678,8 +802,18 @@ export function App() {
         onRetryTask={(id) =>
           void runTaskAction(id, async () => {
             try {
-              await api.retryTask(id)
+              await api.retryTask(id, false)
               showToast('已重新提交任务')
+            } catch (err) {
+              showToast(err instanceof Error ? err.message : String(err), true)
+            }
+          })
+        }
+        onRetryFailedTask={(id) =>
+          void runTaskAction(id, async () => {
+            try {
+              await api.retryTask(id, true)
+              showToast('已仅补跑失败图片')
             } catch (err) {
               showToast(err instanceof Error ? err.message : String(err), true)
             }
@@ -704,6 +838,8 @@ export function App() {
             }
           })
         }
+        onCleanupFailed={handleCleanupFailed}
+        onBatchDeleteTasks={handleBatchDeleteTasks}
         onReuseTask={handleReuseTask}
         onUseResultAsRef={handleUseResultAsRef}
         onReversePrompt={handleReversePrompt}

@@ -241,13 +241,16 @@ test("full workbench API, security, SSE, text/edit generation, export, and promp
     assert.equal(models.groups.length, 1);
     assert.equal(models.groups[0].id, "group/art-pool");
 
-    // 3. Preferences & Presets persistence
+    // 3. Preferences & Presets persistence (including count/concurrency clamping)
     const prefRes = await fetch(`${base}/api/preferences`, {
       method: "PUT",
       headers: { ...authHeaders, "Content-Type": "application/json" },
-      body: JSON.stringify({ imageModel: "openai/gpt-image-2", ratio: "16:9", resolution: "2K" }),
+      body: JSON.stringify({ imageModel: "openai/gpt-image-2", ratio: "16:9", resolution: "2K", count: 99, concurrency: 99 }),
     });
-    assert.equal((await prefRes.json()).preferences.ratio, "16:9");
+    const prefJson = await prefRes.json();
+    assert.equal(prefJson.preferences.ratio, "16:9");
+    assert.equal(prefJson.preferences.count, 12);
+    assert.equal(prefJson.preferences.concurrency, 4);
 
     const presetCreate = await fetch(`${base}/api/presets`, {
       method: "POST",
@@ -435,7 +438,34 @@ test("full workbench API, security, SSE, text/edit generation, export, and promp
     sseAbort.abort();
     await ssePromise;
 
-    // 8. Delete task cleans up output files & reference snapshots
+    // 8. Storage usage, stats.models, cursor pagination, and delete cleanup
+    const statsRes = await fetch(`${base}/api/stats`, { headers: authHeaders });
+    const statsJson = await statsRes.json();
+    assert.ok(statsJson.stats.models.includes("openai/gpt-image-2"));
+
+    const storageRes = await fetch(`${base}/api/storage`, { headers: authHeaders });
+    const storageJson = await storageRes.json();
+    assert.equal(storageJson.ok, true);
+    assert.ok(storageJson.usage.totalBytes > 0);
+    assert.ok(storageJson.usage.outputsBytes > 0);
+
+    // Cursor pagination over the 3 tasks created so far
+    const page1 = await (await fetch(`${base}/api/tasks?limit=2`, { headers: authHeaders })).json();
+    assert.equal(page1.tasks.length, 2);
+    assert.equal(page1.hasMore, true);
+    const tail = page1.tasks[page1.tasks.length - 1];
+    const page2 = await (
+      await fetch(
+        `${base}/api/tasks?limit=2&beforeCreatedAt=${encodeURIComponent(tail.createdAt)}&beforeId=${encodeURIComponent(tail.id)}`,
+        { headers: authHeaders },
+      )
+    ).json();
+    assert.equal(page2.tasks.length, 1);
+    assert.equal(page2.hasMore, false);
+    assert.notEqual(page2.tasks[0].id, page1.tasks[0].id);
+    assert.notEqual(page2.tasks[0].id, page1.tasks[1].id);
+
+    // Delete task cleans up output files & reference snapshots
     const delRes = await fetch(`${base}/api/tasks/${editTask1.id}`, {
       method: "DELETE",
       headers: authHeaders,
@@ -531,6 +561,130 @@ test("deleting a running task or closing server mid-flight leaves no FK errors o
     await srv.close();
   } finally {
     await new Promise((r) => slowGw.close(r));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("partial_failed retry failedOnly, cancelTask, customSize normalization, cleanup-failed and batch-delete", async () => {
+  let imgCalls = 0;
+  const flakyGw = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    if (req.url === "/v1/images/generations") {
+      imgCalls += 1;
+      if (imgCalls === 2) {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "transient upstream error" } }));
+        return;
+      }
+      if (imgCalls === 4) {
+        // slow call to test cancelTask
+        setTimeout(() => {
+          if (res.writableEnded || res.destroyed) return;
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ data: [{ b64_json: TINY_PNG.toString("base64") }] }));
+        }, 500);
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ data: [{ b64_json: TINY_PNG.toString("base64") }] }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => flakyGw.listen(0, "127.0.0.1", r));
+  const gwPort = flakyGw.address().port;
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-image-retry-"));
+  const token = "retry-session-token-1234567890";
+  const srv = await createWorkbenchServer({
+    dataDir: path.join(tmpDir, "data"),
+    gatewayUrl: `http://127.0.0.1:${gwPort}`,
+    token,
+  });
+  const port = await srv.listen(0);
+  const base = `http://127.0.0.1:${port}`;
+  const authHeaders = { "X-Magpie-Image-Token": token, "Content-Type": "application/json" };
+
+  try {
+    // 1. Create count=2 task with customSize containing unicode ×; second call fails -> partial_failed
+    const cRes = await fetch(`${base}/api/tasks`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        mode: "text-to-image",
+        model: "openai/gpt-image-2",
+        prompt: "partial failure test",
+        customSize: "1024×1024",
+        count: 2,
+        concurrency: 1,
+      }),
+    });
+    assert.equal(cRes.status, 201);
+    const { task: partial } = await cRes.json();
+    assert.equal(partial.params.customSize, "1024x1024");
+
+    const donePartial = await waitFor(async () => {
+      const d = await (await fetch(`${base}/api/tasks/${partial.id}`, { headers: authHeaders })).json();
+      return d.task.status === "partial_failed" ? d.task : null;
+    });
+    assert.equal(donePartial.results.filter((r) => r.ok).length, 1);
+    assert.equal(donePartial.results.filter((r) => !r.ok).length, 1);
+
+    // 2. Retry failedOnly -> creates a count=1 task and succeeds
+    const retryRes = await fetch(`${base}/api/tasks/${partial.id}/retry`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ failedOnly: true }),
+    });
+    assert.equal(retryRes.status, 201);
+    const { task: retried } = await retryRes.json();
+    assert.equal(retried.count, 1);
+    await waitFor(async () => {
+      const d = await (await fetch(`${base}/api/tasks/${retried.id}`, { headers: authHeaders })).json();
+      return d.task.status === "succeeded" ? d.task : null;
+    });
+
+    // 3. Cancel an active slow task -> status becomes cancelled, then cleanup-failed removes it
+    const slowRes = await fetch(`${base}/api/tasks`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ prompt: "slow cancel me", model: "openai/gpt-image-2", count: 1 }),
+    });
+    const { task: slowTask } = await slowRes.json();
+    await new Promise((r) => setTimeout(r, 30));
+    const cancelRes = await fetch(`${base}/api/tasks/${slowTask.id}/cancel`, {
+      method: "POST",
+      headers: authHeaders,
+    });
+    assert.equal(cancelRes.status, 200);
+    await waitFor(async () => {
+      const d = await (await fetch(`${base}/api/tasks/${slowTask.id}`, { headers: authHeaders })).json();
+      return d.task.status === "cancelled" ? d.task : null;
+    });
+
+    const cleanRes = await fetch(`${base}/api/tasks/cleanup-failed`, {
+      method: "POST",
+      headers: authHeaders,
+    });
+    const cleanData = await cleanRes.json();
+    assert.equal(cleanData.ok, true);
+    assert.equal(cleanData.deletedCount, 1);
+
+    // 4. Batch delete the remaining two tasks
+    const batchRes = await fetch(`${base}/api/tasks/batch-delete`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ ids: [partial.id, retried.id] }),
+    });
+    const batchData = await batchRes.json();
+    assert.equal(batchData.ok, true);
+    assert.equal(batchData.deletedCount, 2);
+    assert.equal(batchData.stats.totalTasks, 0);
+  } finally {
+    await srv.close();
+    await new Promise((r) => flakyGw.close(r));
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

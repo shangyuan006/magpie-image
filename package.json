@@ -1,6 +1,6 @@
 {
   "name": "magpie-image-workbench",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "AI image generation workbench sidebar page for Magpie (text-to-image, image-to-image, gallery, prompt assistant)",
   "license": "MIT",
   "type": "module",
